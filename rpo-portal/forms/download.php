@@ -1,0 +1,46 @@
+<?php
+/** Protected, single-use form download endpoint. */
+require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/../includes/auth.php';
+require_auth();
+
+$formId = (int) ($_GET['id'] ?? 0);
+$db = get_db();
+$role = current_role();
+$filePath = null;
+
+if ($formId > 0 && in_array($role, ['admin', 'super_admin'], true)) {
+    $stmt = $db->prepare('SELECT fv.file_path FROM forms f JOIN form_versions fv ON fv.id=f.current_version_id WHERE f.id=?');
+    $stmt->execute([$formId]);
+    $filePath = $stmt->fetchColumn() ?: null;
+} elseif ($formId > 0 && $role === 'teacher') {
+    $stmt = $db->prepare('SELECT fv.file_path, fdr.id AS request_id FROM forms f JOIN form_versions fv ON fv.id=f.current_version_id JOIN form_download_requests fdr ON fdr.form_id=f.id WHERE f.id=? AND fdr.user_id=? AND fdr.status="approved" AND fdr.downloaded_at IS NULL');
+    $stmt->execute([$formId, current_user_id()]);
+    $request = $stmt->fetch();
+    if ($request) {
+        $consume = $db->prepare('UPDATE form_download_requests SET downloaded_at=NOW() WHERE id=? AND downloaded_at IS NULL');
+        $consume->execute([$request['request_id']]);
+        if ($consume->rowCount()) {
+            $filePath = $request['file_path'];
+            log_activity('form_downloaded', 'forms', $formId);
+        }
+    }
+}
+
+$path = $filePath ? __DIR__ . '/../uploads/forms/' . basename($filePath) : '';
+if (!$filePath || !is_file($path)) {
+    flash('error', 'This download is not available. Request access again if needed.');
+    header('Location: /rpo-portal/forms/index.php');
+    exit;
+}
+
+$mime = (new finfo(FILEINFO_MIME_TYPE))->file($path) ?: 'application/octet-stream';
+header('Content-Type: ' . $mime);
+header('Content-Length: ' . filesize($path));
+// Admins may preview inline (their access isn't single-use); teacher downloads
+// always force a real attachment since that request is consumed on download.
+$disposition = (in_array($role, ['admin', 'super_admin'], true) && ($_GET['mode'] ?? '') === 'preview') ? 'inline' : 'attachment';
+header('Content-Disposition: ' . $disposition . '; filename="' . basename($filePath) . '"');
+header('X-Content-Type-Options: nosniff');
+readfile($path);
+exit;

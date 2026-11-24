@@ -1,0 +1,9 @@
+<?php
+/**
+ * Copy this file to config/ai.local.php and paste your key.
+ * ai.local.php is git-ignored — never commit a real key.
+ */
+define('AI_API_KEY', 'sk-ant-...paste-your-key-here...');
+
+// Optional overrides:
+// define('AI_MODEL', 'claude-sonnet-5-5');
