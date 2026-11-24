@@ -22,7 +22,7 @@ if (!defined('AI_MODEL'))      define('AI_MODEL', trim((string) (getenv('AI_MODE
 if (!defined('AI_API_URL'))    define('AI_API_URL', 'https://generativelanguage.googleapis.com/v1beta/models/' . AI_MODEL . ':generateContent');
 if (!defined('AI_MAX_TOKENS')) define('AI_MAX_TOKENS', 1500);             // Gemini counts its "thinking" tokens in this limit
 if (!defined('AI_THINKING'))   define('AI_THINKING', trim((string) (getenv('AI_THINKING_LEVEL') ?: 'low')));   // set AI_THINKING_LEVEL=off to disable
-if (!defined('AI_TIMEOUT'))    define('AI_TIMEOUT', 30);                  // seconds
+if (!defined('AI_TIMEOUT'))    define('AI_TIMEOUT', (int) (getenv('AI_TIMEOUT') ?: 60));   // seconds
 if (!defined('AI_RATE_LIMIT')) define('AI_RATE_LIMIT', 15);               // messages per user session...
 if (!defined('AI_RATE_WINDOW'))define('AI_RATE_WINDOW', 600);             // ...per this many seconds
 
