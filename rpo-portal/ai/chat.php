@@ -7,7 +7,7 @@
  * Returns    {"reply":"...", "sources":[{"id":1,"title":"..."}]}  or  {"error":"..."}
  *
  * Flow: authenticate → CSRF → rate-limit → retrieve relevant research works/forms
- * (reusing the TF-IDF model from includes/recommender.php) → call the Anthropic
+ * (reusing the TF-IDF model from includes/recommender.php) → call the Google Gemini API
  * Messages API from the server → return the reply. The API key never reaches the browser.
  */
 require_once __DIR__ . '/../config/database.php';
@@ -133,12 +133,24 @@ if ($context !== '') {
 /* ── Release the session lock before the slow network call ───── */
 session_write_close();
 
-/* ── Call the Anthropic Messages API ────────────────────────── */
+/* ── Call the Google Gemini API ─────────────────────────────── */
+$contents = [];
+foreach ($messages as $m) {
+    $contents[] = [
+        'role'  => $m['role'] === 'assistant' ? 'model' : 'user',
+        'parts' => [['text' => $m['content']]],
+    ];
+}
+
+$generation = ['maxOutputTokens' => AI_MAX_TOKENS];
+if (AI_THINKING !== '' && strtolower(AI_THINKING) !== 'off') {
+    $generation['thinkingConfig'] = ['thinkingLevel' => AI_THINKING];
+}
+
 $payload = json_encode([
-    'model'      => AI_MODEL,
-    'max_tokens' => AI_MAX_TOKENS,
-    'system'     => $system,
-    'messages'   => $messages,
+    'system_instruction' => ['parts' => [['text' => $system]]],
+    'contents'           => $contents,
+    'generationConfig'   => $generation,
 ], JSON_UNESCAPED_UNICODE);
 
 $ch = curl_init(AI_API_URL);
@@ -149,9 +161,8 @@ curl_setopt_array($ch, [
     CURLOPT_CONNECTTIMEOUT => 10,
     CURLOPT_TIMEOUT        => AI_TIMEOUT,
     CURLOPT_HTTPHEADER     => [
-        'content-type: application/json',
-        'x-api-key: ' . AI_API_KEY,
-        'anthropic-version: 2023-06-01',
+        'Content-Type: application/json',
+        'x-goog-api-key: ' . AI_API_KEY,
     ],
 ]);
 $response = curl_exec($ch);
@@ -168,22 +179,24 @@ $data = json_decode($response, true);
 
 if ($status !== 200 || !is_array($data)) {
     // Log the real reason for the developer; show only a friendly message to the user.
-    error_log('ai/chat.php API error ' . $status . ': ' . substr((string) $response, 0, 500));
-    if ($status === 401 || $status === 403) {
+    error_log('ai/chat.php API error ' . $status . ' (model ' . AI_MODEL . '): ' . substr((string) $response, 0, 500));
+    $apiMsg = strtolower((string) ($data['error']['message'] ?? ''));
+    if ($status === 401 || $status === 403 || str_contains($apiMsg, 'api key')) {
         ai_json(503, ['error' => 'The AI assistant is not configured correctly. Please tell the administrator.']);
     }
-    if ($status === 429 || $status === 529) {
-        ai_json(503, ['error' => 'The AI service is busy right now. Please try again in a moment.']);
+    if ($status === 429 || $status === 503) {
+        ai_json(503, ['error' => 'The AI service is busy or the free limit was reached. Please try again in a moment.']);
     }
     ai_json(502, ['error' => 'The AI service had a problem. Please try again.']);
 }
 
 $reply = '';
-foreach ($data['content'] ?? [] as $block) {
-    if (($block['type'] ?? '') === 'text') $reply .= $block['text'];
+foreach ($data['candidates'][0]['content']['parts'] ?? [] as $part) {
+    if (isset($part['text']) && empty($part['thought'])) $reply .= $part['text'];
 }
 $reply = trim($reply);
 if ($reply === '') {
+    error_log('ai/chat.php empty reply: ' . substr((string) $response, 0, 500));
     ai_json(502, ['error' => 'The AI service returned an empty answer. Please try again.']);
 }
 
