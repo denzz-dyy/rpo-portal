@@ -15,6 +15,8 @@ $errors = [];
 $values = [];
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    csrf_require('submission_create');
+
     // ── Server-side validation ───────────────────────────────
     $values['title']    = trim($_POST['title']    ?? '');
     $values['abstract'] = trim($_POST['abstract'] ?? '');
@@ -34,47 +36,56 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     } elseif ($file['error'] !== UPLOAD_ERR_OK) {
         $errors['research_file'] = 'File upload error. Please try again.';
     } else {
-        $ext     = strtolower(pathinfo($file['name'], PATHINFO_EXTENSION));
-        $allowed = ['pdf','docx'];
-        if (!in_array($ext, $allowed, true)) {
-            $errors['research_file'] = 'Only PDF and DOCX files are accepted.';
-        } elseif ($file['size'] > 20 * 1024 * 1024) {
-            $errors['research_file'] = 'File must be smaller than 20 MB.';
+        $ext = strtolower(pathinfo($file['name'], PATHINFO_EXTENSION));
+        if ($msg = validate_document_upload($file['tmp_name'], $ext, (int) $file['size'])) {
+            $errors['research_file'] = $msg;
         }
     }
 
     if (empty($errors)) {
-        $db          = get_db();
-        $upload_dir  = __DIR__ . '/../uploads/submissions/';
-        if (!is_dir($upload_dir)) mkdir($upload_dir, 0775, true);
-        $filename    = uniqid('sub_', true) . '.' . $ext;
-        move_uploaded_file($file['tmp_name'], $upload_dir . $filename);
+        $db         = get_db();
+        $upload_dir = __DIR__ . '/../uploads/submissions/';
+        $filename   = bin2hex(random_bytes(16)) . '.' . $ext;
 
-        $stmt = $db->prepare('
-            INSERT INTO research_submissions
-                (title, abstract, authors, category, adviser_id, student_id,
-                 file_path, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, "submitted", NOW())
-        ');
-        $stmt->execute([
-            $values['title'], $values['abstract'], $values['authors'],
-            $values['category'], $values['adviser_id'] ?: null,
-            current_user_id(), $filename
-        ]);
-        $submission_id = (int) $db->lastInsertId();
+        if (!save_uploaded_file($file['tmp_name'], $upload_dir . $filename)) {
+            $errors['research_file'] = 'We could not save your file on the server. Please try again, or contact the RPO if this keeps happening.';
+        } else {
+            try {
+                // Submission row, status history and activity log succeed or fail together.
+                $db->beginTransaction();
+                $stmt = $db->prepare('
+                    INSERT INTO research_submissions
+                        (title, abstract, authors, category, adviser_id, student_id,
+                         file_path, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, "submitted", NOW())
+                ');
+                $stmt->execute([
+                    $values['title'], $values['abstract'], $values['authors'],
+                    $values['category'], $values['adviser_id'] ?: null,
+                    current_user_id(), $filename
+                ]);
+                $submission_id = (int) $db->lastInsertId();
 
-        // Seed the initial status-history row and log the action.
-        $db->prepare('
-            INSERT INTO submission_status_history (submission_id, status, changed_by, remarks, created_at)
-            VALUES (?, "submitted", ?, "Initial submission.", NOW())
-        ')->execute([$submission_id, current_user_id()]);
+                $db->prepare('
+                    INSERT INTO submission_status_history (submission_id, status, changed_by, remarks, created_at)
+                    VALUES (?, "submitted", ?, "Initial submission.", NOW())
+                ')->execute([$submission_id, current_user_id()]);
+                $db->commit();
 
-        log_activity('submission_created', 'research_submissions', $submission_id);
+                log_activity('submission_created', 'research_submissions', $submission_id);
 
-        flash('success', 'Submission created successfully!');
-        header('Location: /rpo-portal/submissions/index.php');
-        exit;
+                flash('success', 'Submission created successfully!');
+                header('Location: /rpo-portal/submissions/index.php');
+                exit;
+            } catch (Throwable $e) {
+                if ($db->inTransaction()) $db->rollBack();
+                @unlink($upload_dir . $filename);   // don't leave an orphaned file behind
+                error_log('submissions/create.php failed: ' . $e->getMessage());
+                $errors['general'] = 'Something went wrong while saving your submission. Nothing was saved — please try again.';
+            }
+        }
     }
+    if (isset($errors['general'])) flash('error', $errors['general']);
 }
 
 // ── Load advisers for dropdown ───────────────────────────────
@@ -140,6 +151,7 @@ include __DIR__ . '/../includes/header.php';
 
 <div class="card">
   <form method="POST" enctype="multipart/form-data" id="submission-wizard" novalidate>
+    <?= csrf_field('submission_create') ?>
 
     <!-- STEP 1 — Basic Information -->
     <div class="wizard-step">

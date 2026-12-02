@@ -19,7 +19,12 @@ if ($notification) {
     if (!$notification['is_read']) {
         $db->prepare('UPDATE notifications SET is_read = 1 WHERE id = ?')->execute([$id]);
     }
-    header('Location: ' . ($notification['link'] ?: '/rpo-portal/notifications/index.php'));
+    // Only follow internal links (a stored link should never send users off-site).
+    $target = (string) $notification['link'];
+    if ($target === '' || strncmp($target, '/rpo-portal/', 12) !== 0) {
+        $target = '/rpo-portal/notifications/index.php';
+    }
+    header('Location: ' . $target);
     exit;
 }
 

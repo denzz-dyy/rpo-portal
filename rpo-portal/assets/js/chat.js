@@ -118,11 +118,15 @@
     autosize();
     const typing = addTyping();
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 70000);   // a bit above the server's own timeout
+
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
         credentials: 'same-origin',
+        signal: controller.signal,
         body: JSON.stringify({ messages: history.slice(-8) })
       });
       let data = null;
@@ -134,17 +138,48 @@
         addMessage('bot', data.reply, data.sources);
       } else {
         history.pop();   // let the user retry the same question
-        addMessage('bot', (data && data.error) || 'Something went wrong. Please try again.');
+        let msg = (data && data.error) || 'Something went wrong. Please try again.';
+        if (res.status === 401) msg = 'Your session has ended. Please log in again to keep chatting.';
+        if (res.status === 403) msg = 'This page has been open for a while. Please refresh it and try again.';
+        addFailure(msg, text, res.status !== 401 && res.status !== 403);
       }
     } catch (err) {
       typing.remove();
       history.pop();
-      addMessage('bot', 'Could not reach the server. Check your connection and try again.');
+      addFailure(err && err.name === 'AbortError'
+        ? 'The assistant took too long to answer. Please try again.'
+        : 'Could not reach the server. Check your connection and try again.', text, true);
     } finally {
+      clearTimeout(timer);
       busy = false;
       sendBtn.disabled = false;
       input.focus();
     }
+  }
+
+  /** Error bubble with an optional one-tap "Try again" that re-sends the same question. */
+  function addFailure(message, originalText, canRetry) {
+    const div = addMessage('bot', message);
+    div.setAttribute('role', 'alert');
+    if (canRetry) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ai-chip';
+      btn.style.marginTop = '8px';
+      btn.textContent = 'Try again';
+      btn.addEventListener('click', () => { btn.disabled = true; send(originalText); });
+      div.appendChild(btn);
+    }
+  }
+
+  /* ── clear conversation ── */
+  const clearBtn = document.getElementById('ai-chat-clear');
+  if (clearBtn) {
+    clearBtn.addEventListener('click', () => {
+      history.length = 0;
+      Array.from(log.querySelectorAll('.ai-msg')).forEach(n => n.remove());
+      addMessage('bot', 'Conversation cleared. How can I help with the RPO Portal?');
+    });
   }
 
   form.addEventListener('submit', e => { e.preventDefault(); send(input.value); });

@@ -33,6 +33,8 @@ $role = current_role();
 
 $errors = [];
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    csrf_require('submission_status', '/rpo-portal/submissions/update-status.php?id=' . $id);
+
     $new_status = trim($_POST['status'] ?? '');
     $remarks    = trim($_POST['remarks'] ?? '');
 
@@ -49,14 +51,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 
     if (empty($errors)) {
-        $db->beginTransaction();
-        $db->prepare('UPDATE research_submissions SET status = ?, updated_at = NOW() WHERE id = ?')
-           ->execute([$new_status, $id]);
-        $db->prepare('
-            INSERT INTO submission_status_history (submission_id, status, changed_by, remarks, created_at)
-            VALUES (?, ?, ?, ?, NOW())
-        ')->execute([$id, $new_status, current_user_id(), $remarks ?: null]);
-        $db->commit();
+        try {
+            $db->beginTransaction();
+            // Re-check the current status inside the transaction so two reviewers
+            // can't both apply a transition from the same stale status.
+            $lock = $db->prepare('SELECT status FROM research_submissions WHERE id = ? FOR UPDATE');
+            $lock->execute([$id]);
+            if ($lock->fetchColumn() !== $sub['status']) {
+                $db->rollBack();
+                flash('error', 'This submission was just updated by someone else. Please review its new status.');
+                header('Location: /rpo-portal/submissions/update-status.php?id=' . $id);
+                exit;
+            }
+            $db->prepare('UPDATE research_submissions SET status = ?, updated_at = NOW() WHERE id = ?')
+               ->execute([$new_status, $id]);
+            $db->prepare('
+                INSERT INTO submission_status_history (submission_id, status, changed_by, remarks, created_at)
+                VALUES (?, ?, ?, ?, NOW())
+            ')->execute([$id, $new_status, current_user_id(), $remarks ?: null]);
+            $db->commit();
+        } catch (Throwable $e) {
+            if ($db->inTransaction()) $db->rollBack();
+            error_log('update-status.php failed: ' . $e->getMessage());
+            flash('error', 'The status could not be updated. Nothing was changed — please try again.');
+            header('Location: /rpo-portal/submissions/update-status.php?id=' . $id);
+            exit;
+        }
 
         log_activity('status_changed', 'research_submissions', $id);
 
@@ -133,6 +153,8 @@ include __DIR__ . '/../includes/header.php';
     <p class="text-muted text-sm">No further status changes are available for this submission.</p>
   <?php else: ?>
   <form method="POST" data-validate>
+    <?= csrf_field('submission_status') ?>
+    <input type="hidden" name="id" value="<?= $id ?>">
     <div class="form-group">
       <label for="status">New Status <span class="required">*</span></label>
       <select id="status" name="status" required>

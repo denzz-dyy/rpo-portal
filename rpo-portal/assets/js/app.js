@@ -215,36 +215,108 @@ document.querySelectorAll('.copy-btn').forEach(btn => {
 });
 
 /* ── FullCalendar Init (Booking Calendar page) ──────────────── */
-// Include FullCalendar CDN on the booking calendar page; this block
-// runs only if the #booking-calendar element exists.
+// Runs only when #booking-calendar exists. Responsive: a readable list view
+// on phones, a month grid on larger screens. Clicking a booking opens a
+// details dialog; clicking a free date (students) pre-fills the request form.
 document.addEventListener('DOMContentLoaded', () => {
   const calEl = document.getElementById('booking-calendar');
   if (typeof FullCalendar === 'undefined' || !calEl) return;
 
+  const isStudent = calEl.dataset.role === 'student';
+  const mq        = window.matchMedia('(max-width: 700px)');
+  const dialog    = document.getElementById('booking-modal');
+  const body      = document.getElementById('booking-modal-body');
+  const esc       = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const todayStr  = new Date().toISOString().slice(0, 10);
+
+  const row = (label, value) => value
+    ? `<div class="rpo-detail"><div class="rpo-detail__label">${esc(label)}</div><div class="rpo-detail__value">${esc(value)}</div></div>`
+    : '';
+
+  function showDetails(ev) {
+    if (!dialog || !body) return;
+    const p = ev.extendedProps;
+    const statusLabel = p.status === 'approved' ? 'Approved' : 'Pending approval';
+    body.innerHTML =
+      `<span class="badge badge-${esc(p.status)}">${statusLabel}</span>` +
+      row('Date', p.date) + row('Time', p.time) + row('Room', p.room) +
+      (p.visible
+        ? row('Booked by', p.student) + row('Purpose', p.purpose) + row('Adviser', p.adviser) +
+          row('Group members', p.members) + row('Equipment', p.equipment)
+        : '<p class="text-sm text-muted" style="margin-top:12px">This slot is reserved by another student.</p>');
+    if (typeof dialog.showModal === 'function') dialog.showModal();
+    else alert(`${ev.title}\n${p.date}\n${p.time}`);
+  }
+
+  function prefill(dateStr, startStr, endStr) {
+    const form = document.getElementById('booking-form');
+    const date = document.getElementById('booking_date');
+    if (!form || !date) return;
+    date.value = dateStr;
+    const ts = document.getElementById('time_start');
+    const te = document.getElementById('time_end');
+    if (startStr && ts) ts.value = startStr;
+    if (endStr && te)   te.value = endStr;
+    form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    (startStr ? document.getElementById('purpose') : ts)?.focus({ preventScroll: true });
+  }
+
   const calendar = new FullCalendar.Calendar(calEl, {
-    initialView:   'dayGridMonth',
-    headerToolbar: {
-      left:   'prev,next today',
-      center: 'title',
-      right:  'dayGridMonth,timeGridWeek,timeGridDay'
+    initialView: mq.matches ? 'listWeek' : 'dayGridMonth',
+    headerToolbar: mq.matches
+      ? { left: 'prev,next', center: 'title', right: 'today' }
+      : { left: 'prev,next today', center: 'title', right: 'dayGridMonth,timeGridWeek,timeGridDay,listWeek' },
+    buttonText: { today: 'Today', month: 'Month', week: 'Week', day: 'Day', list: 'List' },
+    height: 'auto',
+    nowIndicator: true,
+    navLinks: !mq.matches,
+    weekends: false,                       // the lab is open Monday–Friday
+    slotMinTime: '07:00:00',
+    slotMaxTime: '18:00:00',
+    slotDuration: '00:30:00',
+    expandRows: true,
+    businessHours: { daysOfWeek: [1, 2, 3, 4, 5], startTime: '08:00', endTime: '17:00' },
+    selectable: isStudent,
+    selectConstraint: 'businessHours',
+    selectAllow: (info) => info.startStr.slice(0, 10) >= todayStr,
+    eventTimeFormat: { hour: 'numeric', minute: '2-digit', meridiem: 'short' },
+    noEventsContent: 'No bookings this week.',
+    events: '/rpo-portal/bookings/events.php',
+    eventSourceFailure: () => {
+      calEl.insertAdjacentHTML('beforebegin', '<div class="alert alert-danger" data-dismiss="6000">The calendar could not load bookings. Please refresh the page.</div>');
     },
-    height:        'auto',
-    events:        '/rpo-portal/bookings/events.php',   // JSON feed from PHP
     eventClick(info) {
-      // TODO: Show booking details in a modal
-      alert(`${info.event.title}\n${info.event.extendedProps.purpose || ''}`);
+      info.jsEvent.preventDefault();
+      showDetails(info.event);
     },
     dateClick(info) {
-      // TODO: Pre-fill booking form with clicked date
-      const bookingDate = document.getElementById('booking_date');
-      if (bookingDate) {
-        bookingDate.value = info.dateStr;
-        document.getElementById('booking-form')
-          ?.scrollIntoView({ behavior: 'smooth' });
-      }
-    }
+      if (!isStudent || info.dateStr.slice(0, 10) < todayStr) return;
+      prefill(info.dateStr.slice(0, 10));
+    },
+    select(info) {
+      // Drag across a time range in week/day view → pre-fill date + times.
+      if (!isStudent || !info.startStr.includes('T')) return;
+      prefill(info.startStr.slice(0, 10), info.startStr.slice(11, 16), info.endStr.slice(11, 16));
+      calendar.unselect();
+    },
   });
   calendar.render();
+
+  // Re-pick the layout if the device is rotated / window resized across the breakpoint.
+  mq.addEventListener?.('change', () => window.location.reload());
+
+  // Dialog close handling (buttons + click on backdrop).
+  dialog?.querySelectorAll('[data-dialog-close]').forEach((b) => b.addEventListener('click', () => dialog.close()));
+  dialog?.addEventListener('click', (e) => { if (e.target === dialog) dialog.close(); });
+});
+
+/* ── Generic dialogs: any <dialog> with data-dialog-close buttons ─────── */
+document.addEventListener('DOMContentLoaded', () => {
+  document.querySelectorAll('dialog.rpo-dialog').forEach((d) => {
+    d.querySelectorAll('[data-dialog-close]').forEach((b) => {
+      if (!b.dataset.bound) { b.dataset.bound = '1'; b.addEventListener('click', () => d.close()); }
+    });
+  });
 });
 
 // ── Notification Bell Dropdown ────────────────────────────────────────────

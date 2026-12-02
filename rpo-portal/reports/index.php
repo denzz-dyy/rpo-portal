@@ -6,6 +6,7 @@
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/auth.php';
 require_once __DIR__ . '/../includes/charts.php';
+require_once __DIR__ . '/../includes/report-data.php';
 require_role(['admin', 'super_admin', 'teacher']);
 
 $page_title = 'Reports';
@@ -13,52 +14,25 @@ $active_nav = 'reports';
 
 $db = get_db();
 
-// Report 1: Submissions by status
-$by_status = $db->query('
-    SELECT status, COUNT(*) AS total
-    FROM research_submissions
-    GROUP BY status
-')->fetchAll();
+// Date range: a quick preset (?range=30|month|year|all) or custom ?from=&to=
+[$range_from, $range_to] = report_resolve_range($_GET);
+$range_label  = report_range_label($range_from, $range_to);
+$active_range = (string) ($_GET['range'] ?? (($range_from || $range_to) ? 'custom' : 'all'));
+$export_qs    = http_build_query(array_filter(['from' => $range_from, 'to' => $range_to]));
 
-// Report 2: Submissions by category
-$by_category = $db->query('
-    SELECT category, COUNT(*) AS total
-    FROM research_submissions
-    GROUP BY category
-')->fetchAll();
-
-// Report 3: Submissions by adviser
-$by_adviser = $db->query('
-    SELECT u.full_name AS adviser, COUNT(rs.id) AS total
-    FROM research_submissions rs
-    LEFT JOIN users u ON u.id = rs.adviser_id
-    GROUP BY rs.adviser_id, u.full_name
-    ORDER BY total DESC
-')->fetchAll();
-
-// Report 4: Lab bookings by status
-$bookings_by_status = $db->query('
-    SELECT status, COUNT(*) AS total FROM lab_bookings GROUP BY status
-')->fetchAll();
-
-// Report 5: Research Directory works by College
-$by_college = $db->query('
-    SELECT COALESCE(c.name, "Unassigned") AS college, COUNT(rw.id) AS total
-    FROM research_works rw
-    LEFT JOIN colleges c ON c.id = rw.college_id
-    GROUP BY rw.college_id, c.name
-    ORDER BY total DESC
-')->fetchAll();
-
-// Report 6: SDG coverage across the Research Directory
-$by_sdg = $db->query('
-    SELECT CONCAT("SDG ", s.sdg_number, " — ", s.title) AS sdg, COUNT(ws.research_work_id) AS total
-    FROM sdgs s
-    LEFT JOIN research_work_sdgs ws ON ws.sdg_id = s.id
-    GROUP BY s.id, s.sdg_number, s.title
-    HAVING total > 0
-    ORDER BY s.sdg_number
-')->fetchAll();
+try {
+    $datasets = report_datasets($db, $range_from, $range_to);
+} catch (Throwable $e) {
+    error_log('reports/index.php: ' . $e->getMessage());
+    flash('error', 'Some report data could not be loaded. Please try again.');
+    $datasets = [];
+}
+$by_status          = $datasets['by_status']['rows']          ?? [];
+$by_category        = $datasets['by_category']['rows']        ?? [];
+$by_adviser         = $datasets['by_adviser']['rows']         ?? [];
+$bookings_by_status = $datasets['bookings_by_status']['rows'] ?? [];
+$by_college         = $datasets['by_college']['rows']         ?? [];
+$by_sdg             = $datasets['by_sdg']['rows']             ?? [];
 
 // ── Derived summary metrics (no extra queries — reuse the sets above) ──
 $submissions_total = array_sum(array_column($by_status, 'total'));
@@ -102,18 +76,45 @@ include __DIR__ . '/../includes/header.php';
 <div class="page-header">
   <div>
     <h1 class="page-title">Reports &amp; Analytics</h1>
+    <p class="page-subtitle">Showing: <strong><?= htmlspecialchars($range_label) ?></strong></p>
   </div>
-  <button type="button" class="btn btn-outline no-print" onclick="window.print()">
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="vertical-align:-3px;margin-right:6px"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
-    Print Report
-  </button>
+  <div class="d-flex gap-2 flex-wrap no-print">
+    <a class="btn btn-outline" href="/rpo-portal/reports/export.php?format=xlsx<?= $export_qs ? '&amp;' . htmlspecialchars($export_qs) : '' ?>">⬇ Excel (.xlsx)</a>
+    <a class="btn btn-outline" href="/rpo-portal/reports/export.php?format=csv&amp;dataset=detail_submissions<?= $export_qs ? '&amp;' . htmlspecialchars($export_qs) : '' ?>">⬇ CSV</a>
+    <button type="button" class="btn btn-primary" onclick="window.print()" title="Choose &quot;Save as PDF&quot; in the print dialog">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="vertical-align:-3px;margin-right:6px"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
+      Print / Save as PDF
+    </button>
+  </div>
+</div>
+
+<!-- Date range filter -->
+<div class="card mb-3 no-print">
+  <form method="GET" class="filter-bar" id="report-filter">
+    <div class="d-flex gap-1 flex-wrap" role="group" aria-label="Quick date ranges">
+      <?php foreach (['30' => 'Last 30 days', 'month' => 'This month', 'year' => 'This year', 'all' => 'All time'] as $key => $label): ?>
+        <a class="btn btn-sm <?= $active_range === $key ? 'btn-primary' : 'btn-outline' ?>"
+           href="/rpo-portal/reports/index.php?range=<?= $key ?>"><?= $label ?></a>
+      <?php endforeach; ?>
+    </div>
+    <div class="form-group" style="margin:0">
+      <label for="from">From</label>
+      <input type="date" id="from" name="from" value="<?= htmlspecialchars((string) $range_from) ?>" max="<?= date('Y-m-d') ?>">
+    </div>
+    <div class="form-group" style="margin:0">
+      <label for="to">To</label>
+      <input type="date" id="to" name="to" value="<?= htmlspecialchars((string) $range_to) ?>" max="<?= date('Y-m-d') ?>">
+    </div>
+    <button type="submit" class="btn btn-primary btn-sm">Apply</button>
+  </form>
+  <p class="text-xs text-muted mt-1">Submissions use the date submitted, lab bookings the booking date, and the Research Directory the research date.</p>
 </div>
 
 <div class="print-header">
   <img src="/rpo-portal/assets/images/logo.png" alt="" class="print-header__logo">
   <div>
     <h1>Reports &amp; Analytics</h1>
-    <p>Generated <?= date('F j, Y \a\t g:i A') ?></p>
+    <p><?= htmlspecialchars($range_label) ?> · Generated <?= date('F j, Y \a\t g:i A') ?></p>
   </div>
 </div>
 

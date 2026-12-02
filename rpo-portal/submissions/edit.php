@@ -31,7 +31,11 @@ if (!$can_edit) {
 $errors = [];
 $values = $sub;
 
+$new_saved_file = null;   // path of a file saved during this request (cleaned up on failure)
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    csrf_require('submission_edit');
+
     $values['title']    = trim($_POST['title']    ?? '');
     $values['abstract'] = trim($_POST['abstract'] ?? '');
     $values['authors']  = trim($_POST['authors']  ?? '');
@@ -49,43 +53,57 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $errors['research_file'] = 'File upload error. Please try again.';
         } else {
             $ext = strtolower(pathinfo($file['name'], PATHINFO_EXTENSION));
-            if (!in_array($ext, ['pdf', 'docx'], true)) {
-                $errors['research_file'] = 'Only PDF and DOCX files are accepted.';
-            } elseif ($file['size'] > 20 * 1024 * 1024) {
-                $errors['research_file'] = 'File must be smaller than 20 MB.';
+            if ($msg = validate_document_upload($file['tmp_name'], $ext, (int) $file['size'])) {
+                $errors['research_file'] = $msg;
             } else {
-                $upload_dir = __DIR__ . '/../uploads/submissions/';
-                if (!is_dir($upload_dir)) mkdir($upload_dir, 0775, true);
-                $new_file_path = uniqid('sub_', true) . '.' . $ext;
-                move_uploaded_file($file['tmp_name'], $upload_dir . $new_file_path);
+                $upload_dir     = __DIR__ . '/../uploads/submissions/';
+                $new_file_path  = bin2hex(random_bytes(16)) . '.' . $ext;
+                if (save_uploaded_file($file['tmp_name'], $upload_dir . $new_file_path)) {
+                    $new_saved_file = $upload_dir . $new_file_path;
+                } else {
+                    $new_file_path = $sub['file_path'];
+                    $errors['research_file'] = 'We could not save your file on the server. Please try again.';
+                }
             }
         }
     }
 
     if (empty($errors)) {
-        $db->beginTransaction();
-        $db->prepare('
-            UPDATE research_submissions
-            SET title = ?, abstract = ?, authors = ?, category = ?, file_path = ?, updated_at = NOW()
-            WHERE id = ?
-        ')->execute([$values['title'], $values['abstract'], $values['authors'],
-                     $values['category'], $new_file_path, $id]);
-
-        // A student resubmission moves the status back to under_review.
-        if ($role === 'student' && $sub['status'] === 'revisions_needed') {
-            $db->prepare('UPDATE research_submissions SET status = "under_review" WHERE id = ?')
-               ->execute([$id]);
+        try {
+            $db->beginTransaction();
             $db->prepare('
-                INSERT INTO submission_status_history (submission_id, status, changed_by, remarks, created_at)
-                VALUES (?, "under_review", ?, "Resubmitted by student.", NOW())
-            ')->execute([$id, current_user_id()]);
-        }
-        $db->commit();
+                UPDATE research_submissions
+                SET title = ?, abstract = ?, authors = ?, category = ?, file_path = ?, updated_at = NOW()
+                WHERE id = ?
+            ')->execute([$values['title'], $values['abstract'], $values['authors'],
+                         $values['category'], $new_file_path, $id]);
 
-        log_activity('submission_updated', 'research_submissions', $id);
-        flash('success', 'Submission updated successfully.');
-        header('Location: /rpo-portal/submissions/view.php?id=' . $id);
-        exit;
+            // A student resubmission moves the status back to under_review.
+            if ($role === 'student' && $sub['status'] === 'revisions_needed') {
+                $db->prepare('UPDATE research_submissions SET status = "under_review" WHERE id = ?')
+                   ->execute([$id]);
+                $db->prepare('
+                    INSERT INTO submission_status_history (submission_id, status, changed_by, remarks, created_at)
+                    VALUES (?, "under_review", ?, "Resubmitted by student.", NOW())
+                ')->execute([$id, current_user_id()]);
+            }
+            $db->commit();
+
+            // Old file is only removed once the new one is safely committed.
+            if ($new_saved_file && $sub['file_path'] && $sub['file_path'] !== $new_file_path) {
+                @unlink(__DIR__ . '/../uploads/submissions/' . basename($sub['file_path']));
+            }
+
+            log_activity('submission_updated', 'research_submissions', $id);
+            flash('success', 'Submission updated successfully.');
+            header('Location: /rpo-portal/submissions/view.php?id=' . $id);
+            exit;
+        } catch (Throwable $e) {
+            if ($db->inTransaction()) $db->rollBack();
+            if ($new_saved_file) @unlink($new_saved_file);
+            error_log('submissions/edit.php failed: ' . $e->getMessage());
+            flash('error', 'Something went wrong while saving your changes. Nothing was changed — please try again.');
+        }
     }
 }
 
@@ -105,6 +123,7 @@ include __DIR__ . '/../includes/header.php';
 
 <div class="card">
   <form method="POST" enctype="multipart/form-data" data-validate>
+    <?= csrf_field('submission_edit') ?>
 
     <div class="form-group">
       <label for="title">Research Title <span class="required">*</span></label>

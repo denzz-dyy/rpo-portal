@@ -33,7 +33,7 @@ if ($role === 'student' && (int) $sub['student_id'] !== current_user_id()) {
     exit;
 }
 
-$can_edit_doi = in_array($role, ['admin', 'teacher'], true)
+$can_edit_doi = in_array($role, ['admin', 'super_admin', 'teacher'], true)
     || ($role === 'student' && (int) $sub['student_id'] === current_user_id());
 
 $history_stmt = $db->prepare('
@@ -113,7 +113,7 @@ elseif ($status === 'published') $fillPct = 100;
     <?php if (in_array($role, ['admin', 'super_admin'], true) || ($role === 'student' && $sub['status'] === 'revisions_needed')): ?>
       <a href="/rpo-portal/submissions/edit.php?id=<?= $id ?>" class="btn btn-outline">Edit Submission</a>
     <?php endif; ?>
-    <?php if (in_array($role, ['admin','teacher'], true)): ?>
+    <?php if (in_array($role, ['admin', 'super_admin', 'teacher'], true)): ?>
       <a href="/rpo-portal/submissions/update-status.php?id=<?= $id ?>" class="btn btn-primary">
         Update Status
       </a>
@@ -204,15 +204,21 @@ elseif ($status === 'published') $fillPct = 100;
     <?php if ($sub['file_path']): ?>
     <div class="card mb-2">
       <h2 class="fw-semibold mb-2">Document</h2>
-      <a href="/rpo-portal/uploads/submissions/<?= htmlspecialchars($sub['file_path']) ?>"
-         class="btn btn-outline btn-sm" target="_blank">
-        ⬇ Download File
-      </a>
+      <div class="d-flex gap-2 flex-wrap">
+        <a href="/rpo-portal/submissions/download.php?id=<?= $id ?>" class="btn btn-outline btn-sm">
+          ⬇ Download File
+        </a>
+        <?php if (strtolower(pathinfo($sub['file_path'], PATHINFO_EXTENSION)) === 'pdf'): ?>
+        <a href="/rpo-portal/submissions/download.php?id=<?= $id ?>&amp;mode=preview" class="btn btn-outline btn-sm" target="_blank" rel="noopener">
+          👁 Preview PDF
+        </a>
+        <?php endif; ?>
+      </div>
     </div>
     <?php endif; ?>
 
     <!-- Review Comments (SHOULD scope) -->
-    <?php if (in_array($role, ['admin','teacher'], true)): ?>
+    <?php if (in_array($role, ['admin', 'super_admin', 'teacher'], true)): ?>
     <div class="card">
       <h2 class="fw-semibold mb-2">Add Review Comment</h2>
       <form method="POST" action="/rpo-portal/submissions/comment.php" data-validate>
