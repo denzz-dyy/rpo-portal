@@ -20,7 +20,10 @@ if (!is_logged_in() || !ai_is_configured()) return;
         <strong>RPO Assistant</strong>
         <span class="ai-chat-sub">Ask about the portal or find research</span>
       </div>
-      <button type="button" class="ai-chat-close" id="ai-chat-close" aria-label="Close assistant">&times;</button>
+      <div class="d-flex align-center gap-1">
+        <button type="button" class="ai-chat-close" id="ai-chat-clear" aria-label="Clear conversation" title="Clear conversation" style="font-size:.78rem;width:auto;padding:4px 8px">Clear</button>
+        <button type="button" class="ai-chat-close" id="ai-chat-close" aria-label="Close assistant">&times;</button>
+      </div>
     </header>
 
     <div class="ai-chat-log" id="ai-chat-log" aria-live="polite">

@@ -9,9 +9,16 @@ $db = get_db();
 $role = current_role();
 $filePath = null;
 
+$versionId = (int) ($_GET['version'] ?? 0);
 if ($formId > 0 && in_array($role, ['admin', 'super_admin'], true)) {
-    $stmt = $db->prepare('SELECT fv.file_path FROM forms f JOIN form_versions fv ON fv.id=f.current_version_id WHERE f.id=?');
-    $stmt->execute([$formId]);
+    if ($versionId > 0) {
+        // Admins can fetch any archived version from the version-history page.
+        $stmt = $db->prepare('SELECT file_path FROM form_versions WHERE id=? AND form_id=?');
+        $stmt->execute([$versionId, $formId]);
+    } else {
+        $stmt = $db->prepare('SELECT fv.file_path FROM forms f JOIN form_versions fv ON fv.id=f.current_version_id WHERE f.id=?');
+        $stmt->execute([$formId]);
+    }
     $filePath = $stmt->fetchColumn() ?: null;
 } elseif ($formId > 0 && $role === 'teacher') {
     $stmt = $db->prepare('SELECT fv.file_path, fdr.id AS request_id FROM forms f JOIN form_versions fv ON fv.id=f.current_version_id JOIN form_download_requests fdr ON fdr.form_id=f.id WHERE f.id=? AND fdr.user_id=? AND fdr.status="approved" AND fdr.downloaded_at IS NULL');

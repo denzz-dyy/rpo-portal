@@ -337,6 +337,14 @@ function describe_activity(array $log): array {
         'booking_rejected'       => ['label' => 'rejected a lab booking',              'icon' => 'x'],
         'booking_cancelled'      => ['label' => 'cancelled a lab booking',             'icon' => 'x'],
         'login'                  => ['label' => 'logged in',                          'icon' => 'user'],
+        'submission_downloaded'  => ['label' => 'downloaded a submission document',   'icon' => 'download'],
+        'submission_updated'     => ['label' => 'updated a submission',               'icon' => 'refresh'],
+        'report_exported'        => ['label' => 'exported a report',                  'icon' => 'download'],
+        'account_created'        => ['label' => 'created a user account',             'icon' => 'user'],
+        'account_terminated'     => ['label' => 'terminated a user account',          'icon' => 'x'],
+        'account_reactivated'    => ['label' => 'reactivated a user account',         'icon' => 'check'],
+        'account_role_changed'   => ['label' => 'changed a user account role',        'icon' => 'refresh'],
+        'account_password_reset' => ['label' => 'reset a user password',              'icon' => 'lock'],
     ];
     $meta = $map[$log['action_type']] ?? ['label' => str_replace('_', ' ', $log['action_type']), 'icon' => 'dot'];
     $ref  = $log['ref_id'] ? ' #' . (int) $log['ref_id'] : '';
@@ -373,6 +381,9 @@ function activity_icon_svg(string $icon): string {
 /** Lab operating schedule used to compute the utilization rate. Adjust to the real lab hours. */
 const LAB_HOURS_PER_DAY = 9;              // e.g. 8:00 AM – 5:00 PM
 const LAB_OPEN_WEEKDAYS = [1, 2, 3, 4, 5]; // ISO weekdays: 1 = Mon … 7 = Sun
+const LAB_OPEN_TIME     = '08:00';          // earliest bookable start
+const LAB_CLOSE_TIME    = '17:00';          // latest bookable end
+const LAB_MAX_HOURS     = 4;                // longest single booking
 
 /** Booking status → CSS color (same tokens as the status badges). */
 function booking_status_colors(): array {

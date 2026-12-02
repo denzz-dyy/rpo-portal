@@ -12,13 +12,15 @@ $db = get_db();
 $errors = [];
 $values = [];
 
-if (empty($_SESSION['account_csrf'])) {
-    $_SESSION['account_csrf'] = bin2hex(random_bytes(32));
+$roles_list = ['student' => 'Student', 'teacher' => 'Teacher', 'admin' => 'Admin', 'super_admin' => 'Super Admin'];
+
+/** Number of active super admins (the system must always keep at least one). */
+function active_super_admin_count(PDO $db): int {
+    return (int) $db->query("SELECT COUNT(*) FROM users WHERE role = 'super_admin' AND is_active = 1")->fetchColumn();
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $token = $_POST['csrf_token'] ?? '';
-    if (!hash_equals($_SESSION['account_csrf'], $token)) {
+    if (!csrf_is_valid('account_manage', $_POST['csrf_token'] ?? null)) {
         $errors['general'] = 'Your form session expired. Please try again.';
     } else {
         $action = $_POST['action'] ?? '';
@@ -61,10 +63,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         if ($action === 'terminate' && !$errors) {
             $accountId = (int) ($_POST['account_id'] ?? 0);
+            $target = $db->prepare('SELECT role, is_active FROM users WHERE id = ?');
+            $target->execute([$accountId]);
+            $t = $target->fetch();
             if ($accountId === (int) current_user_id()) {
                 $errors['general'] = 'You cannot terminate your own account.';
-            } elseif ($accountId < 1) {
+            } elseif ($accountId < 1 || !$t) {
                 $errors['general'] = 'Invalid account selected.';
+            } elseif ($t['role'] === 'super_admin' && $t['is_active'] && active_super_admin_count($db) <= 1) {
+                $errors['general'] = 'You cannot terminate the last active Super Admin.';
             } else {
                 $stmt = $db->prepare('UPDATE users SET is_active = 0 WHERE id = ? AND is_active = 1');
                 $stmt->execute([$accountId]);
@@ -73,6 +80,65 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     flash('success', 'Account terminated. The user can no longer sign in.');
                 } else {
                     flash('warning', 'That account was already inactive or no longer exists.');
+                }
+                header('Location: /rpo-portal/accounts/manage.php');
+                exit;
+            }
+        }
+
+        if ($action === 'reactivate' && !$errors) {
+            $accountId = (int) ($_POST['account_id'] ?? 0);
+            $stmt = $db->prepare('UPDATE users SET is_active = 1 WHERE id = ? AND is_active = 0');
+            $stmt->execute([$accountId]);
+            if ($stmt->rowCount()) {
+                log_activity('account_reactivated', 'users', $accountId);
+                flash('success', 'Account reactivated.');
+            } else {
+                flash('warning', 'That account is already active or no longer exists.');
+            }
+            header('Location: /rpo-portal/accounts/manage.php');
+            exit;
+        }
+
+        if ($action === 'change_role' && !$errors) {
+            $accountId = (int) ($_POST['account_id'] ?? 0);
+            $newRole   = $_POST['role'] ?? '';
+            $target = $db->prepare('SELECT role, is_active FROM users WHERE id = ?');
+            $target->execute([$accountId]);
+            $t = $target->fetch();
+            if (!$t || !isset($roles_list[$newRole])) {
+                $errors['general'] = 'Invalid account or role.';
+            } elseif ($accountId === (int) current_user_id()) {
+                $errors['general'] = 'You cannot change your own role.';
+            } elseif ($t['role'] === 'super_admin' && $newRole !== 'super_admin' && $t['is_active'] && active_super_admin_count($db) <= 1) {
+                $errors['general'] = 'You cannot demote the last active Super Admin.';
+            } elseif ($t['role'] === $newRole) {
+                flash('info', 'That account already has this role.');
+                header('Location: /rpo-portal/accounts/manage.php');
+                exit;
+            } else {
+                $db->prepare('UPDATE users SET role = ? WHERE id = ?')->execute([$newRole, $accountId]);
+                log_activity('account_role_changed', 'users', $accountId);
+                notify_user($accountId, 'Your role was updated', 'Your account role is now ' . $roles_list[$newRole] . '. Changes apply the next time your session refreshes.', '/rpo-portal/index.php');
+                flash('success', 'Role updated to ' . $roles_list[$newRole] . '.');
+                header('Location: /rpo-portal/accounts/manage.php');
+                exit;
+            }
+        }
+
+        if ($action === 'reset_password' && !$errors) {
+            $accountId = (int) ($_POST['account_id'] ?? 0);
+            $newPass   = $_POST['new_password'] ?? '';
+            if (strlen($newPass) < 8) {
+                $errors['general'] = 'The new password must be at least 8 characters.';
+            } else {
+                $stmt = $db->prepare('UPDATE users SET password_hash = ? WHERE id = ?');
+                $stmt->execute([password_hash($newPass, PASSWORD_DEFAULT), $accountId]);
+                if ($stmt->rowCount()) {
+                    log_activity('account_password_reset', 'users', $accountId);
+                    flash('success', 'Password reset. Share the temporary password with the user securely.');
+                } else {
+                    flash('warning', 'No change was made — the account was not found.');
                 }
                 header('Location: /rpo-portal/accounts/manage.php');
                 exit;
@@ -100,7 +166,7 @@ include __DIR__ . '/../includes/header.php';
   <h2 class="fw-semibold mb-2">Create Account</h2>
   <form method="POST" data-validate>
     <input type="hidden" name="action" value="create">
-    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['account_csrf']) ?>">
+    <?= csrf_field('account_manage') ?>
     <div class="form-row">
       <div class="form-group">
         <label for="full_name">Full Name <span class="required">*</span></label>
@@ -111,7 +177,7 @@ include __DIR__ . '/../includes/header.php';
         <label for="role">Role <span class="required">*</span></label>
         <select id="role" name="role" required class="<?= isset($errors['role']) ? 'error' : '' ?>">
           <option value="">— Select role —</option>
-          <?php foreach (['student' => 'Student', 'teacher' => 'Teacher', 'admin' => 'Admin', 'super_admin' => 'Super Admin'] as $value => $label): ?>
+          <?php foreach ($roles_list as $value => $label): ?>
             <option value="<?= $value ?>" <?= ($values['role'] ?? '') === $value ? 'selected' : '' ?>><?= $label ?></option>
           <?php endforeach; ?>
         </select>
@@ -153,12 +219,25 @@ include __DIR__ . '/../includes/header.php';
 
 <div class="card">
   <div class="d-flex justify-between align-center mb-2"><h2 class="fw-semibold">All Accounts</h2><span class="text-sm text-muted"><?= count($accounts) ?> total</span></div>
+  <div class="filter-bar mb-2">
+    <input type="search" id="live-search" placeholder="Search name, username or email…" aria-label="Search accounts">
+    <select data-filter="role" aria-label="Filter by role">
+      <option value="">All roles</option>
+      <?php foreach ($roles_list as $value => $label): ?><option value="<?= $value ?>"><?= $label ?></option><?php endforeach; ?>
+    </select>
+    <select data-filter="state" aria-label="Filter by status">
+      <option value="">Active &amp; terminated</option>
+      <option value="active">Active</option>
+      <option value="terminated">Terminated</option>
+    </select>
+  </div>
   <div class="table-wrapper">
     <table>
       <thead><tr><th>Name</th><th>Username</th><th>Email</th><th>Role</th><th>College/Department</th><th>Status</th><th>Created</th><th></th></tr></thead>
       <tbody>
         <?php foreach ($accounts as $account): ?>
-          <tr>
+          <tr data-search="<?= htmlspecialchars($account['full_name'] . ' ' . $account['username'] . ' ' . $account['email']) ?>"
+              data-filters='<?= htmlspecialchars(json_encode(['role' => $account['role'], 'state' => $account['is_active'] ? 'active' : 'terminated']), ENT_QUOTES) ?>'>
             <td class="fw-semibold"><?= htmlspecialchars($account['full_name']) ?></td>
             <td class="text-sm"><?= htmlspecialchars($account['username']) ?></td>
             <td class="text-sm"><?= htmlspecialchars($account['email']) ?></td>
@@ -167,13 +246,36 @@ include __DIR__ . '/../includes/header.php';
             <td><span class="badge <?= $account['is_active'] ? 'badge-approved' : 'badge-cancelled' ?>"><?= $account['is_active'] ? 'Active' : 'Terminated' ?></span></td>
             <td class="text-sm text-muted"><?= htmlspecialchars($account['created_at']) ?></td>
             <td>
-              <?php if ($account['is_active'] && (int) $account['id'] !== (int) current_user_id()): ?>
-                <form method="POST" onsubmit="return confirm('Terminate this account? The user will no longer be able to sign in.');">
-                  <input type="hidden" name="action" value="terminate"><input type="hidden" name="account_id" value="<?= (int) $account['id'] ?>"><input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['account_csrf']) ?>">
-                  <button type="submit" class="btn btn-danger btn-sm">Terminate</button>
-                </form>
-              <?php elseif ((int) $account['id'] === (int) current_user_id()): ?>
+              <?php $isSelf = (int) $account['id'] === (int) current_user_id(); ?>
+              <?php if ($isSelf): ?>
                 <span class="text-xs text-muted">Current account</span>
+              <?php else: ?>
+                <div class="table-actions">
+                  <?php if ($account['is_active']): ?>
+                    <form method="POST" class="d-flex gap-1 align-center">
+                      <?= csrf_field('account_manage') ?>
+                      <input type="hidden" name="action" value="change_role">
+                      <input type="hidden" name="account_id" value="<?= (int) $account['id'] ?>">
+                      <select name="role" aria-label="Role for <?= htmlspecialchars($account['full_name']) ?>" onchange="if(confirm('Change this account\'s role?')){this.form.submit();}else{this.value='<?= htmlspecialchars($account['role']) ?>';}">
+                        <?php foreach ($roles_list as $value => $label): ?>
+                          <option value="<?= $value ?>" <?= $account['role'] === $value ? 'selected' : '' ?>><?= $label ?></option>
+                        <?php endforeach; ?>
+                      </select>
+                    </form>
+                    <button type="button" class="btn btn-outline btn-sm" data-reset-pw="<?= (int) $account['id'] ?>" data-name="<?= htmlspecialchars($account['full_name']) ?>">Reset password</button>
+                    <form method="POST" onsubmit="return confirm('Terminate this account? The user will no longer be able to sign in.');">
+                      <?= csrf_field('account_manage') ?>
+                      <input type="hidden" name="action" value="terminate"><input type="hidden" name="account_id" value="<?= (int) $account['id'] ?>">
+                      <button type="submit" class="btn btn-danger btn-sm">Terminate</button>
+                    </form>
+                  <?php else: ?>
+                    <form method="POST">
+                      <?= csrf_field('account_manage') ?>
+                      <input type="hidden" name="action" value="reactivate"><input type="hidden" name="account_id" value="<?= (int) $account['id'] ?>">
+                      <button type="submit" class="btn btn-outline btn-sm">Reactivate</button>
+                    </form>
+                  <?php endif; ?>
+                </div>
               <?php endif; ?>
             </td>
           </tr>
@@ -182,5 +284,39 @@ include __DIR__ . '/../includes/header.php';
     </table>
   </div>
 </div>
+
+<dialog class="rpo-dialog" id="reset-pw-dialog" aria-labelledby="reset-pw-title">
+  <form method="POST" id="reset-pw-form" autocomplete="off">
+    <?= csrf_field('account_manage') ?>
+    <input type="hidden" name="action" value="reset_password">
+    <input type="hidden" name="account_id" id="reset-pw-id" value="">
+    <div class="rpo-dialog__header">
+      <h2 id="reset-pw-title" class="fw-semibold">Reset password</h2>
+      <button type="button" class="rpo-dialog__close" data-dialog-close aria-label="Close">&times;</button>
+    </div>
+    <div class="rpo-dialog__body">
+      <p class="text-sm text-muted mb-2" id="reset-pw-name"></p>
+      <label for="reset-pw-input" class="fw-semibold text-sm">New temporary password <span class="required">*</span></label>
+      <input type="password" id="reset-pw-input" name="new_password" minlength="8" required autocomplete="new-password" style="width:100%;margin-top:6px">
+      <span class="text-xs text-muted">At least 8 characters. Share it securely with the account holder.</span>
+    </div>
+    <div class="rpo-dialog__footer">
+      <button type="button" class="btn btn-outline" data-dialog-close>Cancel</button>
+      <button type="submit" class="btn btn-primary">Reset password</button>
+    </div>
+  </form>
+</dialog>
+<script>
+(function () {
+  const dlg = document.getElementById('reset-pw-dialog');
+  document.querySelectorAll('[data-reset-pw]').forEach(btn => btn.addEventListener('click', () => {
+    document.getElementById('reset-pw-id').value = btn.dataset.resetPw;
+    document.getElementById('reset-pw-name').textContent = 'Account: ' + btn.dataset.name;
+    document.getElementById('reset-pw-input').value = '';
+    dlg.showModal();
+    document.getElementById('reset-pw-input').focus();
+  }));
+})();
+</script>
 
 <?php include __DIR__ . '/../includes/footer.php'; ?>

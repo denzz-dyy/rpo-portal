@@ -4,6 +4,7 @@
  */
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/auth.php';
+require_once __DIR__ . '/../includes/charts.php';
 require_role(['admin', 'super_admin', 'teacher']);
 
 $page_title = 'Manage Bookings';
@@ -11,85 +12,92 @@ $active_nav = 'bookings';
 
 // Handle approve / reject / cancel
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $booking_id = (int)($_POST['booking_id'] ?? 0);
+    csrf_require('booking_admin', '/rpo-portal/bookings/admin.php');
+
+    $booking_id = (int) ($_POST['booking_id'] ?? 0);
     $action     = $_POST['action'] ?? '';
     $reason     = trim($_POST['reason'] ?? '');
-    $allowed    = ['approve','reject','cancel'];
+    $verbs      = ['approve' => ['approved', 'approved'], 'reject' => ['rejected', 'rejected'], 'cancel' => ['cancelled', 'cancelled']];
 
-    if (!csrf_is_valid('booking_admin', $_POST['csrf_token'] ?? null)) {
-        flash('error', 'Your form session expired. Please try again.');
+    if (!$booking_id || !isset($verbs[$action])) {
+        flash('error', 'That request was not understood.');
     } elseif ($action === 'reject' && $reason === '') {
         flash('error', 'Please provide a reason for rejecting this booking.');
-        header('Location: /rpo-portal/bookings/admin.php');
-        exit;
-    } elseif ($booking_id && in_array($action, $allowed, true)) {
-        $status_map = ['approve'=>'approved','reject'=>'rejected','cancel'=>'cancelled'];
-        $new_status = $status_map[$action];
-
+    } else {
         $db = get_db();
-        // Double-booking check before approving
-        if ($action === 'approve') {
-            $booking = $db->prepare('SELECT * FROM lab_bookings WHERE id=?');
-            $booking->execute([$booking_id]);
-            $b = $booking->fetch();
+        try {
+            $db->beginTransaction();
+
+            // Lock the row so two reviewers can't decide the same booking at once.
+            $row = $db->prepare('SELECT * FROM lab_bookings WHERE id = ? FOR UPDATE');
+            $row->execute([$booking_id]);
+            $b = $row->fetch();
+
+            $valid_from = ['approve' => ['pending'], 'reject' => ['pending'], 'cancel' => ['approved']];
             if (!$b) {
-                flash('error', 'Booking not found.');
-                header('Location: /rpo-portal/bookings/admin.php');
-                exit;
+                throw new RuntimeException('Booking not found.');
             }
-            $conflict = $db->prepare('
-                SELECT id FROM lab_bookings
-                WHERE booking_date=? AND status="approved" AND id!=?
-                  AND NOT (time_end <= ? OR time_start >= ?)
-            ');
-            $conflict->execute([$b['booking_date'],$booking_id,$b['time_start'],$b['time_end']]);
-            if ($conflict->fetch()) {
-                flash('error', 'Cannot approve: time slot conflict with another approved booking.');
-                header('Location: /rpo-portal/bookings/admin.php');
-                exit;
+            if (!in_array($b['status'], $valid_from[$action], true)) {
+                throw new RuntimeException('This booking is already ' . $b['status'] . ' — refresh to see its current state.');
             }
-        }
+            if ($action === 'approve') {
+                $conflict = $db->prepare('
+                    SELECT id FROM lab_bookings
+                    WHERE booking_date = ? AND status = "approved" AND id != ?
+                      AND NOT (time_end <= ? OR time_start >= ?)
+                ');
+                $conflict->execute([$b['booking_date'], $booking_id, $b['time_start'], $b['time_end']]);
+                if ($conflict->fetch()) {
+                    throw new RuntimeException('Cannot approve: that time slot conflicts with another approved booking.');
+                }
+            }
 
-        $stmt = $db->prepare('SELECT student_id, purpose, booking_date FROM lab_bookings WHERE id=?');
-        $stmt->execute([$booking_id]);
-        $bookingRow = $stmt->fetch();
+            $new_status = $verbs[$action][0];
+            $db->prepare('UPDATE lab_bookings SET status = ?, approved_by = ?, approved_at = NOW(), decision_reason = ? WHERE id = ?')
+               ->execute([$new_status, current_user_id(), $reason ?: null, $booking_id]);
+            $db->commit();
 
-        $db->prepare('UPDATE lab_bookings SET status=?, approved_by=?, approved_at=NOW(), decision_reason=?
-                      WHERE id=?')->execute([$new_status, current_user_id(), $reason ?: null, $booking_id]);
+            log_activity('booking_' . $new_status, 'lab_bookings', $booking_id);
 
-        log_activity('booking_' . $new_status, 'lab_bookings', $booking_id);
-
-        if ($bookingRow) {
+            $when = date('M j, Y', strtotime($b['booking_date']));
+            $slot = substr($b['time_start'], 0, 5) . '–' . substr($b['time_end'], 0, 5);
             if ($new_status === 'approved') {
-                notify_user(
-                    (int) $bookingRow['student_id'],
-                    'Lab Booking Approved',
-                    'Your booking for ' . date('M j, Y', strtotime($bookingRow['booking_date'])) . ' ("' . $bookingRow['purpose'] . '") has been approved.',
-                    '/rpo-portal/bookings/index.php'
-                );
+                notify_user((int) $b['student_id'], 'Lab Booking Approved',
+                    "Your booking for $when ($slot, \"{$b['purpose']}\") has been approved.", '/rpo-portal/bookings/index.php');
             } elseif ($new_status === 'rejected') {
-                notify_user(
-                    (int) $bookingRow['student_id'],
-                    'Lab Booking Rejected',
-                    'Your booking request for ' . date('M j, Y', strtotime($bookingRow['booking_date'])) . ' was rejected: ' . $reason,
-                    '/rpo-portal/bookings/index.php'
-                );
+                notify_user((int) $b['student_id'], 'Lab Booking Rejected',
+                    "Your booking request for $when ($slot) was rejected: $reason", '/rpo-portal/bookings/index.php');
+            } else {
+                notify_user((int) $b['student_id'], 'Lab Booking Cancelled',
+                    "Your approved booking for $when ($slot) was cancelled by the office." . ($reason ? " Reason: $reason" : ''), '/rpo-portal/bookings/index.php');
             }
+            flash('success', 'Booking ' . $verbs[$action][1] . ' successfully.');
+        } catch (RuntimeException $e) {
+            if ($db->inTransaction()) $db->rollBack();
+            flash('error', $e->getMessage());
+        } catch (Throwable $e) {
+            if ($db->inTransaction()) $db->rollBack();
+            error_log('bookings/admin.php failed: ' . $e->getMessage());
+            flash('error', 'The booking could not be updated. Nothing was changed — please try again.');
         }
-
-        flash('success', 'Booking ' . $action . 'd successfully.');
-        header('Location: /rpo-portal/bookings/admin.php');
-        exit;
     }
+    header('Location: /rpo-portal/bookings/admin.php');
+    exit;
 }
 
 $bookings = get_db()->query('
-    SELECT lb.*, u.full_name AS student_name, a.full_name AS adviser_name
+    SELECT lb.*, u.full_name AS student_name, a.full_name AS adviser_name,
+           (lb.status = "pending" AND EXISTS (
+               SELECT 1 FROM lab_bookings x
+               WHERE x.status = "approved" AND x.booking_date = lb.booking_date AND x.id != lb.id
+                 AND NOT (x.time_end <= lb.time_start OR x.time_start >= lb.time_end)
+           )) AS has_conflict
     FROM lab_bookings lb
     JOIN users u ON u.id = lb.student_id
     LEFT JOIN users a ON a.id = lb.adviser_id
-    ORDER BY lb.booking_date DESC, lb.time_start DESC
+    ORDER BY (lb.status = "pending") DESC, lb.booking_date DESC, lb.time_start DESC
 ')->fetchAll();
+$pending_count = count(array_filter($bookings, fn($x) => $x['status'] === 'pending'));
 
 include __DIR__ . '/../includes/header.php';
 ?>
@@ -97,7 +105,8 @@ include __DIR__ . '/../includes/header.php';
 <div class="page-header">
   <div>
     <h1 class="page-title">Manage Bookings</h1>
-    <p class="page-subtitle">Approve, reject, or cancel lab booking requests.</p>
+    <p class="page-subtitle">Approve, reject, or cancel lab booking requests.
+      <?php if ($pending_count): ?><strong><?= $pending_count ?> pending</strong> — shown first.<?php endif; ?></p>
   </div>
   <a href="/rpo-portal/bookings/index.php" class="btn btn-outline">← Calendar</a>
 </div>
@@ -133,13 +142,19 @@ include __DIR__ . '/../includes/header.php';
               data-filters='<?= json_encode(['status'=>$b['status']]) ?>'>
             <td><?= htmlspecialchars($b['student_name']) ?></td>
             <td><?= htmlspecialchars($b['booking_date']) ?></td>
-            <td class="text-sm"><?= htmlspecialchars($b['time_start'].' – '.$b['time_end']) ?></td>
+            <td class="text-sm"><?= htmlspecialchars(substr($b['time_start'],0,5).' – '.substr($b['time_end'],0,5)) ?></td>
             <td><?= htmlspecialchars($b['purpose']) ?></td>
             <td class="text-sm"><?= htmlspecialchars($b['adviser_name'] ?? '—') ?></td>
             <td>
               <span class="badge badge-<?= htmlspecialchars($b['status']) ?>">
                 <?= htmlspecialchars(ucfirst($b['status'])) ?>
               </span>
+              <?php if (!empty($b['has_conflict'])): ?>
+                <div class="text-xs mt-1" style="color:var(--color-danger,#b3261e)">⚠ Overlaps an approved booking</div>
+              <?php endif; ?>
+              <?php if (!empty($b['decision_reason'])): ?>
+                <div class="text-xs text-muted mt-1"><?= htmlspecialchars($b['decision_reason']) ?></div>
+              <?php endif; ?>
             </td>
             <td>
               <?php if ($b['status'] === 'pending'): ?>
@@ -148,7 +163,7 @@ include __DIR__ . '/../includes/header.php';
                   <input type="hidden" name="booking_id" value="<?= (int)$b['id'] ?>">
                   <input type="hidden" name="action" value="approve">
                   <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(csrf_token('booking_admin')) ?>">
-                  <button class="btn btn-accent btn-sm">Approve</button>
+                  <button class="btn btn-accent btn-sm" <?= !empty($b['has_conflict']) ? 'disabled title="Overlaps an approved booking"' : '' ?>>Approve</button>
                 </form>
                 <form method="POST" style="display:inline" data-reject-form>
                   <input type="hidden" name="booking_id" value="<?= (int)$b['id'] ?>">
@@ -179,18 +194,49 @@ include __DIR__ . '/../includes/header.php';
 
 <?php include __DIR__ . '/../includes/footer.php'; ?>
 
+<dialog class="rpo-dialog" id="reject-dialog" aria-labelledby="reject-title">
+  <form method="dialog" id="reject-dialog-form">
+    <div class="rpo-dialog__header">
+      <h2 id="reject-title" class="fw-semibold">Reject booking</h2>
+      <button type="button" class="rpo-dialog__close" data-dialog-close aria-label="Close">&times;</button>
+    </div>
+    <div class="rpo-dialog__body">
+      <p class="text-sm text-muted mb-2" id="reject-summary"></p>
+      <label for="reject-reason" class="fw-semibold text-sm">Reason (shown to the student) <span class="required">*</span></label>
+      <textarea id="reject-reason" rows="3" maxlength="500" required style="width:100%;margin-top:6px"></textarea>
+    </div>
+    <div class="rpo-dialog__footer">
+      <button type="button" class="btn btn-outline" data-dialog-close>Cancel</button>
+      <button type="submit" class="btn btn-danger" value="confirm">Reject booking</button>
+    </div>
+  </form>
+</dialog>
 <script>
-document.querySelectorAll('[data-reject-trigger]').forEach(btn => {
-  btn.addEventListener('click', () => {
-    const reason = prompt('Reason for rejecting this booking (shown to the student):');
-    if (reason === null || reason.trim() === '') return;
-    const form = btn.closest('[data-reject-form]');
-    const input = document.createElement('input');
-    input.type = 'hidden';
-    input.name = 'reason';
-    input.value = reason.trim();
-    form.appendChild(input);
-    form.submit();
+(function () {
+  const dlg = document.getElementById('reject-dialog');
+  const reason = document.getElementById('reject-reason');
+  const summary = document.getElementById('reject-summary');
+  let targetForm = null;
+  document.querySelectorAll('[data-reject-trigger]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      targetForm = btn.closest('[data-reject-form]');
+      const row = btn.closest('tr');
+      summary.textContent = row ? row.children[0].textContent.trim() + ' · ' + row.children[1].textContent.trim() + ' · ' + row.children[2].textContent.trim() : '';
+      reason.value = '';
+      dlg.showModal();
+      reason.focus();
+    });
   });
-});
+  dlg.querySelectorAll('[data-dialog-close]').forEach(b => b.addEventListener('click', () => dlg.close()));
+  document.getElementById('reject-dialog-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const text = reason.value.trim();
+    if (!text || !targetForm) { reason.focus(); return; }
+    const input = document.createElement('input');
+    input.type = 'hidden'; input.name = 'reason'; input.value = text;
+    targetForm.appendChild(input);
+    dlg.close();
+    targetForm.submit();
+  });
+})();
 </script>

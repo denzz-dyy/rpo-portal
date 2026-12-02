@@ -70,60 +70,61 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $errors['form_file'] = 'Upload error, please try again.';
         } else {
             $ext = strtolower(pathinfo($file['name'], PATHINFO_EXTENSION));
-            if (!in_array($ext, ['pdf','docx'], true)) {
-                $errors['form_file'] = 'Only PDF and DOCX are accepted.';
-            } else {
-                // Verify the actual file content matches the claimed extension —
-                // an uploaded filename can be renamed, but its real MIME type can't.
-                $allowedMimes = [
-                    'pdf'  => ['application/pdf'],
-                    'docx' => [
-                        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-                        'application/zip', // .docx is a zip container; some finfo builds report this
-                    ],
-                ];
-                $detected = (new finfo(FILEINFO_MIME_TYPE))->file($file['tmp_name']);
-                if (!in_array($detected, $allowedMimes[$ext], true)) {
-                    $errors['form_file'] = 'The uploaded file does not appear to be a valid ' . strtoupper($ext) . ' file.';
-                }
+            // Verifies the real file content (MIME + signature), not just the filename.
+            if ($msg = validate_document_upload($file['tmp_name'], $ext, (int) $file['size'])) {
+                $errors['form_file'] = $msg;
             }
         }
 
         if (empty($errors)) {
-            $upload_dir  = __DIR__ . '/../uploads/forms/';
-            if (!is_dir($upload_dir)) mkdir($upload_dir, 0775, true);
-            $filename = uniqid('form_', true) . '.' . $ext;
-            move_uploaded_file($file['tmp_name'], $upload_dir . $filename);
+            $upload_dir = __DIR__ . '/../uploads/forms/';
+            $filename   = bin2hex(random_bytes(16)) . '.' . $ext;
 
-            if ($form_id) {
-                // Archive old version, insert new
-                $db->prepare('UPDATE form_versions SET is_current=0 WHERE form_id=?')
-                   ->execute([$form_id]);
-                $db->prepare('INSERT INTO form_versions (form_id, version_number, file_path,
-                              uploaded_by, uploaded_at, is_current)
-                              SELECT form_id, version_number+1, ?, ?, NOW(), 1
-                              FROM form_versions WHERE form_id=? ORDER BY version_number DESC LIMIT 1')
-                   ->execute([$filename, current_user_id(), $form_id]);
-                $new_ver_id = $db->lastInsertId();
-                $db->prepare('UPDATE forms SET form_code=?, name=?, category_id=?, current_version_id=? WHERE id=?')
-                   ->execute([$values['form_code'], $values['name'], $values['category_id'], $new_ver_id, $form_id]);
-                log_activity('form_updated', 'forms', $form_id);
+            if (!save_uploaded_file($file['tmp_name'], $upload_dir . $filename)) {
+                $errors['form_file'] = 'We could not save the file on the server. Please try again.';
             } else {
-                $db->prepare('INSERT INTO forms (form_code, name, category_id) VALUES (?,?,?)')
-                   ->execute([$values['form_code'], $values['name'], $values['category_id']]);
-                $form_id = $db->lastInsertId();
-                $db->prepare('INSERT INTO form_versions
-                              (form_id, version_number, file_path, uploaded_by, uploaded_at, is_current)
-                              VALUES (?,1,?,?,NOW(),1)')
-                   ->execute([$form_id, $filename, current_user_id()]);
-                $new_ver_id = $db->lastInsertId();
-                $db->prepare('UPDATE forms SET current_version_id=? WHERE id=?')
-                   ->execute([$new_ver_id, $form_id]);
-                log_activity('form_uploaded', 'forms', (int) $form_id);
+                try {
+                    // Version archive + new version + form pointer are one atomic change.
+                    $db->beginTransaction();
+                    if ($form_id) {
+                        $db->prepare('UPDATE form_versions SET is_current=0 WHERE form_id=?')
+                           ->execute([$form_id]);
+                        $db->prepare('INSERT INTO form_versions (form_id, version_number, file_path,
+                                      uploaded_by, uploaded_at, is_current)
+                                      SELECT form_id, version_number+1, ?, ?, NOW(), 1
+                                      FROM form_versions WHERE form_id=? ORDER BY version_number DESC LIMIT 1')
+                           ->execute([$filename, current_user_id(), $form_id]);
+                        $new_ver_id = $db->lastInsertId();
+                        $db->prepare('UPDATE forms SET form_code=?, name=?, category_id=?, current_version_id=? WHERE id=?')
+                           ->execute([$values['form_code'], $values['name'], $values['category_id'], $new_ver_id, $form_id]);
+                        $db->commit();
+                        log_activity('form_updated', 'forms', $form_id);
+                        $success_msg = 'New form version uploaded successfully!';
+                    } else {
+                        $db->prepare('INSERT INTO forms (form_code, name, category_id) VALUES (?,?,?)')
+                           ->execute([$values['form_code'], $values['name'], $values['category_id']]);
+                        $form_id = (int) $db->lastInsertId();
+                        $db->prepare('INSERT INTO form_versions
+                                      (form_id, version_number, file_path, uploaded_by, uploaded_at, is_current)
+                                      VALUES (?,1,?,?,NOW(),1)')
+                           ->execute([$form_id, $filename, current_user_id()]);
+                        $new_ver_id = $db->lastInsertId();
+                        $db->prepare('UPDATE forms SET current_version_id=? WHERE id=?')
+                           ->execute([$new_ver_id, $form_id]);
+                        $db->commit();
+                        log_activity('form_uploaded', 'forms', $form_id);
+                        $success_msg = 'Form uploaded successfully!';
+                    }
+                    flash('success', $success_msg);
+                    header('Location: /rpo-portal/forms/manage.php');
+                    exit;
+                } catch (Throwable $e) {
+                    if ($db->inTransaction()) $db->rollBack();
+                    @unlink($upload_dir . $filename);
+                    error_log('forms/manage.php upload failed: ' . $e->getMessage());
+                    $errors['general'] = 'The form could not be saved. Nothing was changed — please try again.';
+                }
             }
-            flash('success', $form_id ? 'New form version uploaded successfully!' : 'Form uploaded successfully!');
-            header('Location: /rpo-portal/forms/manage.php');
-            exit;
         }
     }
 }

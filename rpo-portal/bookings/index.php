@@ -13,6 +13,7 @@ $role       = current_role();
 
 // Handle booking request submission (students)
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && $role === 'student') {
+    csrf_require('booking_create', '/rpo-portal/bookings/index.php');
     $date       = trim($_POST['booking_date']  ?? '');
     $time_start = trim($_POST['time_start']    ?? '');
     $time_end   = trim($_POST['time_end']      ?? '');
@@ -27,10 +28,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $role === 'student') {
     if (!$time_start) $b_errors[] = 'Start time is required.';
     if (!$time_end)   $b_errors[] = 'End time is required.';
     if (!$purpose)    $b_errors[] = 'Purpose is required.';
-    $startTimestamp = strtotime('1970-01-01 ' . $time_start);
-    $endTimestamp   = strtotime('1970-01-01 ' . $time_end);
-    if ($startTimestamp === false || $endTimestamp === false || $endTimestamp <= $startTimestamp) {
-        $b_errors[] = 'End time must be after start time.';
+    if (strlen($purpose) > 500) $b_errors[] = 'Purpose must be 500 characters or fewer.';
+
+    // Date: real calendar date, today or later, on a lab-open weekday.
+    $dateObj = $date ? DateTimeImmutable::createFromFormat('!Y-m-d', $date) : false;
+    if ($date && (!$dateObj || $dateObj->format('Y-m-d') !== $date)) {
+        $b_errors[] = 'Please choose a valid booking date.';
+    } elseif ($dateObj) {
+        if ($date < date('Y-m-d')) {
+            $b_errors[] = 'You cannot book a date that has already passed.';
+        } elseif (!in_array((int) $dateObj->format('N'), LAB_OPEN_WEEKDAYS, true)) {
+            $b_errors[] = 'The laboratory is open Monday to Friday only.';
+        }
+    }
+
+    // Time: valid HH:MM, end after start, inside opening hours, within the per-booking limit.
+    $validTime = fn($t) => (bool) preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $t);
+    if ($time_start && $time_end) {
+        if (!$validTime($time_start) || !$validTime($time_end)) {
+            $b_errors[] = 'Please enter valid start and end times.';
+        } elseif ($time_end <= $time_start) {
+            $b_errors[] = 'End time must be after start time.';
+        } else {
+            if ($time_start < LAB_OPEN_TIME || $time_end > LAB_CLOSE_TIME) {
+                $b_errors[] = 'Bookings must fall within lab hours (' . date('g:i A', strtotime(LAB_OPEN_TIME)) . ' – ' . date('g:i A', strtotime(LAB_CLOSE_TIME)) . ').';
+            }
+            $mins = (strtotime("1970-01-01 $time_end") - strtotime("1970-01-01 $time_start")) / 60;
+            if ($mins > LAB_MAX_HOURS * 60) {
+                $b_errors[] = 'A single booking can be at most ' . LAB_MAX_HOURS . ' hours.';
+            }
+        }
     }
 
     if (empty($b_errors)) {
@@ -42,19 +69,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $role === 'student') {
               AND NOT (time_end <= ? OR time_start >= ?)
         ');
         $conflict->execute([$date, $time_start, $time_end]);
+        $own = $db->prepare('
+            SELECT id FROM lab_bookings
+            WHERE student_id = ? AND booking_date = ? AND status IN ("pending","approved")
+              AND NOT (time_end <= ? OR time_start >= ?)
+        ');
+        $own->execute([current_user_id(), $date, $time_start, $time_end]);
         if ($conflict->fetch()) {
             $b_errors[] = 'That time slot is already booked. Please choose another.';
+        } elseif ($own->fetch()) {
+            $b_errors[] = 'You already have a pending or approved booking that overlaps this time.';
         } else {
-            $db->prepare('INSERT INTO lab_bookings
-                (student_id, booking_date, time_start, time_end, purpose,
-                 room_label, group_members, equipment_needed, adviser_id, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, "pending", NOW())
-            ')->execute([current_user_id(), $date, $time_start, $time_end,
-                         $purpose, $room, $members, $equipment ?: null, $adviser_id ?: null]);
-            log_activity('booking_requested', 'lab_bookings', (int) $db->lastInsertId());
-            flash('success', 'Booking request submitted! Awaiting approval.');
-            header('Location: /rpo-portal/bookings/index.php');
-            exit;
+            try {
+                $db->prepare('INSERT INTO lab_bookings
+                    (student_id, booking_date, time_start, time_end, purpose,
+                     room_label, group_members, equipment_needed, adviser_id, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, "pending", NOW())
+                ')->execute([current_user_id(), $date, $time_start, $time_end,
+                             $purpose, $room, $members, $equipment ?: null, $adviser_id ?: null]);
+                log_activity('booking_requested', 'lab_bookings', (int) $db->lastInsertId());
+                flash('success', 'Booking request submitted! Awaiting approval.');
+                header('Location: /rpo-portal/bookings/index.php');
+                exit;
+            } catch (Throwable $e) {
+                error_log('bookings/index.php insert failed: ' . $e->getMessage());
+                $b_errors[] = 'Your request could not be saved. Please try again.';
+            }
         }
     }
     foreach ($b_errors as $e) flash('error', $e);
@@ -98,8 +138,26 @@ include __DIR__ . '/../includes/header.php';
 
 <!-- FullCalendar -->
 <div class="card mb-3">
-  <div id="booking-calendar"></div>
+  <div class="cal-legend no-print" aria-label="Calendar legend">
+    <span><i class="cal-dot cal-dot--approved"></i> Approved</span>
+    <span><i class="cal-dot cal-dot--pending"></i> Pending approval</span>
+    <?php if ($role === 'student'): ?><span><i class="cal-dot cal-dot--other"></i> Reserved by others</span><?php endif; ?>
+    <span class="cal-legend__hint">Lab hours: <?= date('g:i A', strtotime(LAB_OPEN_TIME)) ?>–<?= date('g:i A', strtotime(LAB_CLOSE_TIME)) ?>, Mon–Fri<?= $role === 'student' ? ' · tap a date to start a request' : '' ?></span>
+  </div>
+  <div id="booking-calendar" data-role="<?= htmlspecialchars($role) ?>"></div>
 </div>
+
+<!-- Booking details dialog -->
+<dialog class="rpo-dialog" id="booking-modal" aria-labelledby="booking-modal-title">
+  <div class="rpo-dialog__header">
+    <h2 id="booking-modal-title" class="fw-semibold">Booking details</h2>
+    <button type="button" class="rpo-dialog__close" data-dialog-close aria-label="Close">&times;</button>
+  </div>
+  <div class="rpo-dialog__body" id="booking-modal-body"></div>
+  <div class="rpo-dialog__footer">
+    <button type="button" class="btn btn-outline" data-dialog-close>Close</button>
+  </div>
+</dialog>
 
 <!-- Laboratory Usage Summary -->
 <div class="usage-header" id="usage-summary">
@@ -234,6 +292,7 @@ include __DIR__ . '/../includes/header.php';
 <div class="card" id="booking-form">
   <h2 class="fw-semibold mb-2">Request a Slot</h2>
   <form method="POST" data-validate>
+    <?= csrf_field('booking_create') ?>
     <div class="form-row">
       <div class="form-group">
         <label for="booking_date">Date <span class="required">*</span></label>
@@ -242,11 +301,11 @@ include __DIR__ . '/../includes/header.php';
       </div>
       <div class="form-group">
         <label for="time_start">Start Time <span class="required">*</span></label>
-        <input type="time" id="time_start" name="time_start" required>
+        <input type="time" id="time_start" name="time_start" required min="<?= LAB_OPEN_TIME ?>" max="<?= LAB_CLOSE_TIME ?>" step="900">
       </div>
       <div class="form-group">
         <label for="time_end">End Time <span class="required">*</span></label>
-        <input type="time" id="time_end" name="time_end" required>
+        <input type="time" id="time_end" name="time_end" required min="<?= LAB_OPEN_TIME ?>" max="<?= LAB_CLOSE_TIME ?>" step="900">
       </div>
     </div>
 
@@ -334,7 +393,7 @@ include __DIR__ . '/../includes/header.php';
               <?php if (in_array($b['status'], ['pending','approved'], true)): ?>
                 <form method="POST" action="/rpo-portal/bookings/cancel.php" onsubmit="return confirm('Cancel this booking?');">
                   <input type="hidden" name="booking_id" value="<?= (int)$b['id'] ?>">
-                  <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(csrf_token('booking_cancel')) ?>">
+                  <?= csrf_field('booking_cancel') ?>
                   <button type="submit" class="btn btn-outline btn-sm">Cancel</button>
                 </form>
               <?php else: ?>

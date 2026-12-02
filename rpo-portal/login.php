@@ -13,11 +13,23 @@ if (is_logged_in()) {
 
 $error = '';
 
+// Simple per-session throttle: 5 failed attempts → 60-second pause.
+$max_attempts = 5;
+$lock_seconds = 60;
+$locked_for   = 0;
+if (!empty($_SESSION['login_locked_until']) && $_SESSION['login_locked_until'] > time()) {
+    $locked_for = (int) $_SESSION['login_locked_until'] - time();
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $identifier = trim($_POST['identifier'] ?? '');
     $password   = $_POST['password'] ?? '';
 
-    if ($identifier === '' || $password === '') {
+    if (!csrf_is_valid('login', $_POST['csrf_token'] ?? null)) {
+        $error = 'Your session expired. Please try signing in again.';
+    } elseif ($locked_for > 0) {
+        $error = 'Too many failed attempts. Please wait ' . $locked_for . ' seconds and try again.';
+    } elseif ($identifier === '' || $password === '') {
         $error = 'Username/email and password are required.';
     } else {
         try {
@@ -32,15 +44,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             if ($user && password_verify($password, $user['password_hash'])) {
                 session_regenerate_id(true);
+                unset($_SESSION['login_attempts'], $_SESSION['login_locked_until'], $_SESSION['csrf_login']);
                 $_SESSION['user_id']   = (int) $user['id'];
                 $_SESSION['full_name'] = $user['full_name'];
                 $_SESSION['role']      = $user['role'];
                 $_SESSION['profile_photo'] = $user['profile_photo'];
+                $_SESSION['verified_at']   = time();
                 log_activity('login', 'users', (int) $user['id']);
                 header('Location: /rpo-portal/index.php');
                 exit;
             } else {
-                $error = 'Invalid credentials. Please try again.';
+                $_SESSION['login_attempts'] = (int) ($_SESSION['login_attempts'] ?? 0) + 1;
+                if ($_SESSION['login_attempts'] >= $max_attempts) {
+                    $_SESSION['login_attempts']     = 0;
+                    $_SESSION['login_locked_until'] = time() + $lock_seconds;
+                    $error = 'Too many failed attempts. Please wait ' . $lock_seconds . ' seconds and try again.';
+                } else {
+                    $error = 'Invalid credentials. Please try again.';
+                }
             }
         } catch (PDOException $e) {
             // Log the real error for debugging, but never expose infra details to the client.
@@ -73,11 +94,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <!-- Form Panel -->
     <div class="login-form-panel">
       <h2 class="login-form-login-title">Log In</h2>
+      <?= render_flash() ?>
       <?php if ($error): ?>
         <div class="alert alert-danger"><?= htmlspecialchars($error) ?></div>
       <?php endif; ?>
 
       <form method="POST" action="/rpo-portal/login.php" data-validate>
+        <?= csrf_field('login') ?>
         <div class="form-group">
           <label for="identifier">Username or Email <span class="required">*</span></label>
           <div class="input-icon-wrap">
@@ -104,7 +127,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             </button>
           </div>
         </div>
-        <button type="submit" class="btn btn-primary">Sign in</button>
+        <button type="submit" class="btn btn-primary"<?= $locked_for > 0 ? ' disabled' : '' ?>>Sign in</button>
       </form>
 
       <div class="login-form-footer">

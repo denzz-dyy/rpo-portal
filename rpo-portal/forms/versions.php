@@ -36,7 +36,7 @@ include __DIR__ . '/../includes/header.php';
 <div class="card">
   <div class="table-wrapper"><table><thead><tr><th>Version</th><th>Uploaded</th><th>Uploaded By</th><th>Status</th><th>File</th></tr></thead><tbody>
     <?php foreach ($versions as $version): ?>
-      <tr><td class="fw-semibold">v<?= (int) $version['version_number'] ?></td><td class="text-sm text-muted"><?= htmlspecialchars($version['uploaded_at']) ?></td><td><?= htmlspecialchars($version['uploaded_by_name']) ?></td><td><span class="badge <?= $version['is_current'] ? 'badge-approved' : 'badge-cancelled' ?>"><?= $version['is_current'] ? 'Current' : 'Archived' ?></span></td><td><a class="btn btn-outline btn-sm" href="/rpo-portal/uploads/forms/<?= rawurlencode($version['file_path']) ?>" target="_blank">Download</a></td></tr>
+      <tr><td class="fw-semibold">v<?= (int) $version['version_number'] ?></td><td class="text-sm text-muted"><?= htmlspecialchars($version['uploaded_at']) ?></td><td><?= htmlspecialchars($version['uploaded_by_name']) ?></td><td><span class="badge <?= $version['is_current'] ? 'badge-approved' : 'badge-cancelled' ?>"><?= $version['is_current'] ? 'Current' : 'Archived' ?></span></td><td><a class="btn btn-outline btn-sm" href="/rpo-portal/forms/download.php?id=<?= $formId ?>&amp;version=<?= (int) $version['id'] ?>">Download</a></td></tr>
     <?php endforeach; ?>
   </tbody></table></div>
 </div>
