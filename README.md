@@ -27,8 +27,8 @@ The RPO Portal is a PHP/MySQL web application that manages:
 | Front-end | HTML5, CSS3, JavaScript (ES6+)      |
 | Calendar  | FullCalendar.js v6                  |
 | Back-end  | PHP 8+                              |
-| Database  | MySQL 8 / MariaDB                   |
-| Server    | Apache (XAMPP / Laragon)            |
+| Database  | MySQL 8                             |
+| Server    | Render                              |
 
 ---
 
