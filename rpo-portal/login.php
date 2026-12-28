@@ -98,7 +98,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       <?php if ($error): ?>
         <div class="alert alert-danger"><?= htmlspecialchars($error) ?></div>
       <?php endif; ?>
-        <!-- Password Field -->
+        <!-- Username or Email Field -->
       <form method="POST" action="/rpo-portal/login.php" data-validate>
         <?= csrf_field('login') ?>
         <div class="form-group">
