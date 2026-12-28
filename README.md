@@ -94,8 +94,8 @@ rpo-portal/
 
 ### Prerequisites
 
-- XAMPP / Laragon (PHP 8.1+, MySQL 8 / MariaDB 10.6+, Apache)
-- Place the project folder inside `htdocs/` (XAMPP) or `www/` (Laragon)
+- XAMPP / (PHP 8.1+, MySQL 8 / Apache)
+- Place the project folder inside `htdocs/` (XAMPP)
 
 ### Steps
 
