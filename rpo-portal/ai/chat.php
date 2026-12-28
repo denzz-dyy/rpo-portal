@@ -201,3 +201,10 @@ if ($reply === '') {
 }
 
 ai_json(200, ['reply' => $reply, 'sources' => $sources]);
+/*
+ * AI Assistant
+ * A chatbot for the Research Portal that answers questions about using
+ * the portal and finds related research and forms. It uses Google Gemini.
+ * Only logged-in users can use it, and there is a limit on how many
+ * messages they can send.
+ */
