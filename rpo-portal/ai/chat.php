@@ -65,6 +65,25 @@ if (count($hits) >= AI_RATE_LIMIT) {
 $hits[] = $now;
 $_SESSION['ai_chat_hits'] = array_values($hits);
 
+/* ── Quick commands: instant answers, no AI call ────────────── */
+$command = strtolower($question);
+if ($command === '/help') {
+    ai_json(200, ['reply' => "Quick commands:\n- /help: show this list\n- /forms: list RPO forms\n\nYou can also ask about submitting research, lab bookings, or the Research Directory.", 'sources' => []]);
+}
+if ($command === '/forms') {
+    try {
+        $rows  = get_db()->query('SELECT form_code, name FROM forms ORDER BY form_code')->fetchAll();
+        $lines = array_map(fn($f) => "- {$f['form_code']}: {$f['name']}", $rows);
+        $reply = $lines
+            ? "RPO forms:\n" . implode("\n", $lines) . "\n\nOpen the Forms Library to request access."
+            : 'There are no forms in the Forms Library yet.';
+        ai_json(200, ['reply' => $reply, 'sources' => []]);
+    } catch (Throwable $e) {
+        error_log('ai/chat.php /forms failed: ' . $e->getMessage());
+        ai_json(500, ['error' => 'Could not load the forms list. Please try again.']);
+    }
+}
+
 /* ── Retrieval: find portal data relevant to the question ───── */
 $sources = [];
 $context = '';
