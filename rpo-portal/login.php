@@ -98,7 +98,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       <?php if ($error): ?>
         <div class="alert alert-danger"><?= htmlspecialchars($error) ?></div>
       <?php endif; ?>
-
+        <!-- Username or Email Field -->
       <form method="POST" action="/rpo-portal/login.php" data-validate>
         <?= csrf_field('login') ?>
         <div class="form-group">
@@ -112,6 +112,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                    placeholder="username or email@cjc.edu.ph" autofocus>
           </div>
         </div>
+        <!-- Password Field -->
         <div class="form-group">
           <label for="password">Password <span class="required">*</span></label>
           <div class="input-icon-wrap">
@@ -129,7 +130,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         </div>
         <button type="submit" class="btn btn-primary"<?= $locked_for > 0 ? ' disabled' : '' ?>>Sign in</button>
       </form>
-
+        <!-- Form Footer -->
       <div class="login-form-footer">
         <span>Secured portal</span>
         <span class="login-form-footer-dot"></span>
