@@ -39,15 +39,6 @@ if (!ai_is_configured()) {
     ai_json(503, ['error' => 'The AI assistant is not set up yet. Ask the administrator to add the API key.']);
 }
 
-/* ── Rate limit (per login session) ─────────────────────────── */
-$now  = time();
-$hits = array_filter($_SESSION['ai_chat_hits'] ?? [], fn($t) => $t > $now - AI_RATE_WINDOW);
-if (count($hits) >= AI_RATE_LIMIT) {
-    ai_json(429, ['error' => 'You are sending messages too quickly. Please wait a few minutes.']);
-}
-$hits[] = $now;
-$_SESSION['ai_chat_hits'] = array_values($hits);
-
 /* ── Read + sanitise the conversation ───────────────────────── */
 $body = json_decode((string) file_get_contents('php://input'), true);
 $raw  = is_array($body['messages'] ?? null) ? $body['messages'] : [];
@@ -65,11 +56,27 @@ if (!$messages || end($messages)['role'] !== 'user') {
 }
 $question = end($messages)['content'];
 
+/* ── Rate limit (per login session) ─────────────────────────── */
+$now  = time();
+$hits = array_filter($_SESSION['ai_chat_hits'] ?? [], fn($t) => $t > $now - AI_RATE_WINDOW);
+if (count($hits) >= AI_RATE_LIMIT) {
+    ai_json(429, ['error' => 'You are sending messages too quickly. Please wait a few minutes.']);
+}
+$hits[] = $now;
+$_SESSION['ai_chat_hits'] = array_values($hits);
+
 /* ── Retrieval: find portal data relevant to the question ───── */
 $sources = [];
 $context = '';
+
+// Short follow-ups ("who wrote it?") have too few keywords, so include the previous question.
+$searchText = $question;
+$userTexts  = array_column(array_filter($messages, fn($m) => $m['role'] === 'user'), 'content');
+if (count($userTexts) > 1 && count(preg_split('/\s+/u', $question)) <= 5) {
+    $searchText = $userTexts[count($userTexts) - 2] . ' ' . $question;
+}
 try {
-    $works = rec_search($question, 4);
+    $works = rec_search($searchText, 4);
     foreach ($works as $w) {
         $snippet = mb_substr(trim((string) $w['abstract']), 0, 280);
         $context .= sprintf(
@@ -82,7 +89,7 @@ try {
     }
 
     // Forms Library: match form NAMES by keyword overlap (codes all start with "RPO", so they are ignored)
-    $qTokens = array_unique(rec_tokenize($question));
+    $qTokens = array_unique(rec_tokenize($searchText));
     if ($qTokens) {
         $forms  = get_db()->query('SELECT form_code, name FROM forms')->fetchAll();
         $ranked = [];
@@ -102,11 +109,12 @@ try {
 }
 
 /* ── System prompt ──────────────────────────────────────────── */
-$role = current_role() ?? 'user';
+$role  = current_role() ?? 'user';
+$today = (new DateTime('now', new DateTimeZone('Asia/Manila')))->format('l, F j, Y');
 $system = <<<PROMPT
-You are the RPO Assistant inside the Research Portal of the Research and Publication Office (RPO) at Cor Jesu College. The person you are talking to is signed in as: {$role}.
+You are the RPO Assistant inside the Research Portal of the Research and Publication Office (RPO) at Cor Jesu College. The person you are talking to is signed in as: {$role}. Today is {$today}.
 
-Your job: help with how to use this portal and with finding research in the college's Research Directory. Be concise (under about 150 words), friendly, and use plain English. Use short bullet points for steps.
+Your job: help with how to use this portal and with finding research in the college's Research Directory. Be concise (under about 150 words), friendly, and use plain words. Reply in the language the person uses (English, Filipino, or a mix). Use short bullet points for steps.
 
 What the portal does:
 - Students submit research through a 5-step wizard (Basic Info, Researchers, Adviser, Documents, Review & Submit). Submissions move through: Submitted, Under Review, Revisions Needed, Approved, Published. Students get a notification on every status change, and "My Research" shows progress.
@@ -151,24 +159,30 @@ $payload = json_encode([
     'system_instruction' => ['parts' => [['text' => $system]]],
     'contents'           => $contents,
     'generationConfig'   => $generation,
-], JSON_UNESCAPED_UNICODE);
+], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
 
-$ch = curl_init(AI_API_URL);
-curl_setopt_array($ch, [
-    CURLOPT_POST           => true,
-    CURLOPT_POSTFIELDS     => $payload,
-    CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_CONNECTTIMEOUT => 10,
-    CURLOPT_TIMEOUT        => AI_TIMEOUT,
-    CURLOPT_HTTPHEADER     => [
-        'Content-Type: application/json',
-        'x-goog-api-key: ' . AI_API_KEY,
-    ],
-]);
-$response = curl_exec($ch);
-$status   = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-$curlErr  = curl_error($ch);
-curl_close($ch);
+// Try up to twice: a temporary server error (500/503) often works on the second attempt.
+for ($attempt = 1; $attempt <= 2; $attempt++) {
+    $ch = curl_init(AI_API_URL);
+    curl_setopt_array($ch, [
+        CURLOPT_POST           => true,
+        CURLOPT_POSTFIELDS     => $payload,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CONNECTTIMEOUT => 10,
+        CURLOPT_TIMEOUT        => AI_TIMEOUT,
+        CURLOPT_HTTPHEADER     => [
+            'Content-Type: application/json',
+            'x-goog-api-key: ' . AI_API_KEY,
+        ],
+    ]);
+    $response = curl_exec($ch);
+    $status   = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $curlErr  = curl_error($ch);
+    curl_close($ch);
+
+    if ($status !== 500 && $status !== 503) break;
+    if ($attempt < 2) sleep(1);
+}
 
 if ($response === false) {
     error_log('ai/chat.php cURL error: ' . $curlErr);
@@ -194,10 +208,20 @@ $reply = '';
 foreach ($data['candidates'][0]['content']['parts'] ?? [] as $part) {
     if (isset($part['text']) && empty($part['thought'])) $reply .= $part['text'];
 }
-$reply = trim($reply);
+$reply  = trim($reply);
+$finish = $data['candidates'][0]['finishReason'] ?? '';
+
+// The model declined to answer: tell the user to rephrase instead of showing a generic error.
+if ($reply === '' && ($finish === 'SAFETY' || isset($data['promptFeedback']['blockReason']))) {
+    ai_json(200, ['reply' => 'Sorry, I can\'t answer that. Try asking about the portal or RPO research.', 'sources' => []]);
+}
 if ($reply === '') {
     error_log('ai/chat.php empty reply: ' . substr((string) $response, 0, 500));
     ai_json(502, ['error' => 'The AI service returned an empty answer. Please try again.']);
+}
+
+if ($finish === 'MAX_TOKENS') {
+    $reply .= "\n\n(Answer cut off. Ask me to continue.)";
 }
 
 ai_json(200, ['reply' => $reply, 'sources' => $sources]);
