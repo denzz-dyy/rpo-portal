@@ -13,7 +13,7 @@ if (is_logged_in()) {
 
 $error = '';
 
-// Simple per-session throttle: 5 failed attempts → 60-second pause.
+// Simple per-session throttle: 5 failed attempts → 60-second pause..
 $max_attempts = 5;
 $lock_seconds = 60;
 $locked_for   = 0;
