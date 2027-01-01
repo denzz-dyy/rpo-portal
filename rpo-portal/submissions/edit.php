@@ -71,15 +71,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (empty($errors)) {
         try {
             $db->beginTransaction();
+            // Lock and re-verify current status inside the transaction so a student
+            // resubmission cannot overwrite a concurrent admin/adviser decision.
+            $lock = $db->prepare('SELECT status, file_path FROM research_submissions WHERE id = ? FOR UPDATE');
+            $lock->execute([$id]);
+            $currentRow = $lock->fetch();
+            if (!$currentRow) {
+                $db->rollBack();
+                if ($new_saved_file) @unlink($new_saved_file);
+                flash('error', 'This submission no longer exists.');
+                header('Location: /rpo-portal/submissions/index.php');
+                exit;
+            }
+            if ($role === 'student' && $currentRow['status'] !== 'revisions_needed') {
+                $db->rollBack();
+                if ($new_saved_file) @unlink($new_saved_file);
+                flash('error', 'This submission status was just updated and can no longer be resubmitted.');
+                header('Location: /rpo-portal/submissions/view.php?id=' . $id);
+                exit;
+            }
+
+            $old_file_path = $currentRow['file_path'];
+            $effective_file = $new_saved_file ? $new_file_path : $old_file_path;
+
             $db->prepare('
                 UPDATE research_submissions
                 SET title = ?, abstract = ?, authors = ?, category = ?, file_path = ?, updated_at = NOW()
                 WHERE id = ?
             ')->execute([$values['title'], $values['abstract'], $values['authors'],
-                         $values['category'], $new_file_path, $id]);
+                         $values['category'], $effective_file, $id]);
 
             // A student resubmission moves the status back to under_review.
-            if ($role === 'student' && $sub['status'] === 'revisions_needed') {
+            if ($role === 'student' && $currentRow['status'] === 'revisions_needed') {
                 $db->prepare('UPDATE research_submissions SET status = "under_review" WHERE id = ?')
                    ->execute([$id]);
                 $db->prepare('
@@ -90,8 +113,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $db->commit();
 
             // Old file is only removed once the new one is safely committed.
-            if ($new_saved_file && $sub['file_path'] && $sub['file_path'] !== $new_file_path) {
-                @unlink(__DIR__ . '/../uploads/submissions/' . basename($sub['file_path']));
+            if ($new_saved_file && $old_file_path && $old_file_path !== $effective_file) {
+                @unlink(__DIR__ . '/../uploads/submissions/' . basename($old_file_path));
             }
 
             log_activity('submission_updated', 'research_submissions', $id);

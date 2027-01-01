@@ -25,10 +25,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         flash('error', 'Please provide a reason for rejecting this booking.');
     } else {
         $db = get_db();
+        $lock_name = null;
         try {
+            // Peek booking date/room so concurrent decisions on the same slot
+            // serialize on a single advisory lock before opening the transaction.
+            // This prevents two overlapping pending bookings from both reading
+            // zero approved conflicts under REPEATABLE READ, and avoids deadlocks.
+            $peek = $db->prepare('SELECT booking_date, room_label FROM lab_bookings WHERE id = ?');
+            $peek->execute([$booking_id]);
+            $meta = $peek->fetch();
+            if (!$meta) {
+                throw new RuntimeException('Booking not found.');
+            }
+
+            $lock_name = 'rpo_lab_' . $meta['booking_date'] . '_' . substr(md5((string) $meta['room_label']), 0, 12);
+            $lockStmt  = $db->prepare('SELECT GET_LOCK(?, 10)');
+            $lockStmt->execute([$lock_name]);
+            if ((int) $lockStmt->fetchColumn() !== 1) {
+                $lock_name = null;
+                throw new RuntimeException('Another reviewer is currently updating this time slot. Please try again.');
+            }
+
             $db->beginTransaction();
 
-            // Lock the row so two reviewers can't decide the same booking at once.
+            // Lock the target row so two reviewers can't decide the same booking at once.
             $row = $db->prepare('SELECT * FROM lab_bookings WHERE id = ? FOR UPDATE');
             $row->execute([$booking_id]);
             $b = $row->fetch();
@@ -37,16 +57,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!$b) {
                 throw new RuntimeException('Booking not found.');
             }
+            if ($b['booking_date'] !== $meta['booking_date'] || (string) $b['room_label'] !== (string) $meta['room_label']) {
+                throw new RuntimeException('This booking was just rescheduled. Please refresh and try again.');
+            }
             if (!in_array($b['status'], $valid_from[$action], true)) {
                 throw new RuntimeException('This booking is already ' . $b['status'] . ' — refresh to see its current state.');
             }
             if ($action === 'approve') {
                 $conflict = $db->prepare('
                     SELECT id FROM lab_bookings
-                    WHERE booking_date = ? AND status = "approved" AND id != ?
+                    WHERE booking_date = ? AND room_label = ? AND status = "approved" AND id != ?
                       AND NOT (time_end <= ? OR time_start >= ?)
+                    LIMIT 1 FOR UPDATE
                 ');
-                $conflict->execute([$b['booking_date'], $booking_id, $b['time_start'], $b['time_end']]);
+                $conflict->execute([$b['booking_date'], $b['room_label'], $booking_id, $b['time_start'], $b['time_end']]);
                 if ($conflict->fetch()) {
                     throw new RuntimeException('Cannot approve: that time slot conflicts with another approved booking.');
                 }
@@ -56,6 +80,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $db->prepare('UPDATE lab_bookings SET status = ?, approved_by = ?, approved_at = NOW(), decision_reason = ? WHERE id = ?')
                ->execute([$new_status, current_user_id(), $reason ?: null, $booking_id]);
             $db->commit();
+
+            // Release the slot lock only AFTER commit so the next waiter sees the committed row.
+            $relStmt = $db->prepare('SELECT RELEASE_LOCK(?)');
+            $relStmt->execute([$lock_name]);
+            $lock_name = null;
 
             log_activity('booking_' . $new_status, 'lab_bookings', $booking_id);
 
@@ -79,6 +108,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($db->inTransaction()) $db->rollBack();
             error_log('bookings/admin.php failed: ' . $e->getMessage());
             flash('error', 'The booking could not be updated. Nothing was changed — please try again.');
+        } finally {
+            if ($lock_name !== null) {
+                try {
+                    $db->prepare('SELECT RELEASE_LOCK(?)')->execute([$lock_name]);
+                } catch (Throwable $ignore) {
+                    error_log('bookings/admin.php RELEASE_LOCK failed: ' . $ignore->getMessage());
+                }
+            }
         }
     }
     header('Location: /rpo-portal/bookings/admin.php');
@@ -89,7 +126,8 @@ $bookings = get_db()->query('
     SELECT lb.*, u.full_name AS student_name, a.full_name AS adviser_name,
            (lb.status = "pending" AND EXISTS (
                SELECT 1 FROM lab_bookings x
-               WHERE x.status = "approved" AND x.booking_date = lb.booking_date AND x.id != lb.id
+               WHERE x.status = "approved" AND x.booking_date = lb.booking_date
+                 AND x.room_label = lb.room_label AND x.id != lb.id
                  AND NOT (x.time_end <= lb.time_start OR x.time_start >= lb.time_end)
            )) AS has_conflict
     FROM lab_bookings lb

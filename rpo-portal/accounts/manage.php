@@ -56,7 +56,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     header('Location: /rpo-portal/accounts/manage.php');
                     exit;
                 } catch (PDOException $e) {
-                    $errors['general'] = 'That username or email address is already in use.';
+                    if ($e->getCode() === '23000' || (int) ($e->errorInfo[1] ?? 0) === 1062) {
+                        $errors['general'] = 'That username or email address is already in use.';
+                    } else {
+                        error_log('accounts/manage.php create failed: ' . $e->getMessage());
+                        $errors['general'] = 'Could not create the account. Please try again.';
+                    }
                 }
             }
         }

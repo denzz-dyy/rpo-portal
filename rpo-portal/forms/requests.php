@@ -6,25 +6,46 @@ $db = get_db();
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $id = (int) ($_POST['request_id'] ?? 0); $decision = $_POST['decision'] ?? '';
     if (csrf_is_valid('form_request_review', $_POST['csrf_token'] ?? null) && $id && in_array($decision, ['approved','rejected'], true)) {
-        $lookup = $db->prepare("SELECT fdr.user_id, f.form_code, f.name AS form_name FROM form_download_requests fdr JOIN forms f ON f.id = fdr.form_id WHERE fdr.id = ?");
-        $lookup->execute([$id]);
-        $reqRow = $lookup->fetch();
+        try {
+            $db->beginTransaction();
+            $lookup = $db->prepare("SELECT fdr.user_id, fdr.status, f.form_code, f.name AS form_name
+                                    FROM form_download_requests fdr
+                                    JOIN forms f ON f.id = fdr.form_id
+                                    WHERE fdr.id = ? FOR UPDATE");
+            $lookup->execute([$id]);
+            $reqRow = $lookup->fetch();
 
-        $stmt = $db->prepare("UPDATE form_download_requests SET status=?, reviewed_by=?, reviewed_at=NOW() WHERE id=? AND status='pending'");
-        $stmt->execute([$decision, current_user_id(), $id]);
-
-        if ($stmt->rowCount() && $reqRow) {
-            notify_user(
-                (int) $reqRow['user_id'],
-                $decision === 'approved' ? 'Form Access Approved' : 'Form Access Denied',
-                $decision === 'approved'
-                    ? 'Your request to access "' . $reqRow['form_code'] . ' — ' . $reqRow['form_name'] . '" was approved. You can now download it.'
-                    : 'Your request to access "' . $reqRow['form_code'] . ' — ' . $reqRow['form_name'] . '" was denied.',
-                '/rpo-portal/forms/index.php'
-            );
+            if (!$reqRow) {
+                $db->rollBack();
+                flash('warning', 'Request not found.');
+            } elseif ($reqRow['status'] !== 'pending') {
+                $db->rollBack();
+                flash('warning', 'Request already reviewed.');
+            } else {
+                $stmt = $db->prepare("UPDATE form_download_requests SET status=?, reviewed_by=?, reviewed_at=NOW() WHERE id=? AND status='pending'");
+                $stmt->execute([$decision, current_user_id(), $id]);
+                if ($stmt->rowCount() === 1) {
+                    $db->commit();
+                    log_activity('form_request_' . $decision, 'form_download_requests', $id);
+                    notify_user(
+                        (int) $reqRow['user_id'],
+                        $decision === 'approved' ? 'Form Access Approved' : 'Form Access Denied',
+                        $decision === 'approved'
+                            ? 'Your request to access "' . $reqRow['form_code'] . ' — ' . $reqRow['form_name'] . '" was approved. You can now download it.'
+                            : 'Your request to access "' . $reqRow['form_code'] . ' — ' . $reqRow['form_name'] . '" was denied.',
+                        '/rpo-portal/forms/index.php'
+                    );
+                    flash('success', 'Request ' . $decision . '.');
+                } else {
+                    $db->rollBack();
+                    flash('warning', 'Request already reviewed.');
+                }
+            }
+        } catch (Throwable $e) {
+            if ($db->inTransaction()) $db->rollBack();
+            error_log('forms/requests.php failed: ' . $e->getMessage());
+            flash('error', 'Could not process the request. Please try again.');
         }
-
-        flash($stmt->rowCount() ? 'success' : 'warning', $stmt->rowCount() ? 'Request ' . $decision . '.' : 'Request already reviewed.');
     } else { flash('error', 'Invalid request.'); }
     header('Location: /rpo-portal/forms/requests.php'); exit;
 }

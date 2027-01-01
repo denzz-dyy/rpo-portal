@@ -54,11 +54,16 @@ if ($doi !== '') {
     }
 }
 
-$db->prepare('UPDATE research_submissions SET doi = ?, updated_at = NOW() WHERE id = ?')
-   ->execute([$doi !== '' ? $doi : null, $id]);
+try {
+    $db->prepare('UPDATE research_submissions SET doi = ?, updated_at = NOW() WHERE id = ?')
+       ->execute([$doi !== '' ? $doi : null, $id]);
 
-log_activity('doi_updated', 'research_submissions', $id);
-flash('success', $doi !== '' ? 'DOI saved.' : 'DOI removed.');
+    log_activity('doi_updated', 'research_submissions', $id);
+    flash('success', $doi !== '' ? 'DOI saved.' : 'DOI removed.');
+} catch (Throwable $e) {
+    error_log('submissions/update-doi.php failed: ' . $e->getMessage());
+    flash('error', 'Could not save the DOI. Please try again.');
+}
 
 header('Location: /rpo-portal/submissions/view.php?id=' . $id);
 exit;

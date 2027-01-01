@@ -65,10 +65,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $role === 'student') {
         $conflict = $db->prepare('
             SELECT id FROM lab_bookings
             WHERE booking_date = ?
+              AND room_label = ?
               AND status = "approved"
               AND NOT (time_end <= ? OR time_start >= ?)
         ');
-        $conflict->execute([$date, $time_start, $time_end]);
+        $conflict->execute([$date, $room, $time_start, $time_end]);
         $own = $db->prepare('
             SELECT id FROM lab_bookings
             WHERE student_id = ? AND booking_date = ? AND status IN ("pending","approved")

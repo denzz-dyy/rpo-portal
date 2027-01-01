@@ -21,16 +21,41 @@ if ($formId > 0 && in_array($role, ['admin', 'super_admin'], true)) {
     }
     $filePath = $stmt->fetchColumn() ?: null;
 } elseif ($formId > 0 && $role === 'teacher') {
-    $stmt = $db->prepare('SELECT fv.file_path, fdr.id AS request_id FROM forms f JOIN form_versions fv ON fv.id=f.current_version_id JOIN form_download_requests fdr ON fdr.form_id=f.id WHERE f.id=? AND fdr.user_id=? AND fdr.status="approved" AND fdr.downloaded_at IS NULL');
-    $stmt->execute([$formId, current_user_id()]);
-    $request = $stmt->fetch();
-    if ($request) {
-        $consume = $db->prepare('UPDATE form_download_requests SET downloaded_at=NOW() WHERE id=? AND downloaded_at IS NULL');
-        $consume->execute([$request['request_id']]);
-        if ($consume->rowCount()) {
-            $filePath = $request['file_path'];
-            log_activity('form_downloaded', 'forms', $formId);
+    try {
+        $db->beginTransaction();
+        $stmt = $db->prepare('SELECT fv.file_path, fdr.id AS request_id
+                              FROM forms f
+                              JOIN form_versions fv ON fv.id = f.current_version_id
+                              JOIN form_download_requests fdr ON fdr.form_id = f.id
+                              WHERE f.id = ? AND fdr.user_id = ?
+                                AND fdr.status = "approved" AND fdr.downloaded_at IS NULL
+                              FOR UPDATE');
+        $stmt->execute([$formId, current_user_id()]);
+        $request = $stmt->fetch();
+        if ($request) {
+            // Confirm the file actually exists on disk before consuming the one-time approval.
+            $candidatePath = __DIR__ . '/../uploads/forms/' . basename($request['file_path']);
+            if (is_file($candidatePath)) {
+                $consume = $db->prepare('UPDATE form_download_requests
+                                         SET downloaded_at = NOW()
+                                         WHERE id = ? AND status = "approved" AND downloaded_at IS NULL');
+                $consume->execute([$request['request_id']]);
+                if ($consume->rowCount() === 1) {
+                    $db->commit();
+                    $filePath = $request['file_path'];
+                    log_activity('form_downloaded', 'forms', $formId);
+                } else {
+                    $db->rollBack();
+                }
+            } else {
+                $db->rollBack();
+            }
+        } else {
+            $db->rollBack();
         }
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        error_log('forms/download.php failed: ' . $e->getMessage());
     }
 }
 

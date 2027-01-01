@@ -20,15 +20,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $role === 'teacher') {
     if (!csrf_is_valid('form_access_request', $_POST['csrf_token'] ?? null) || $formId < 1) {
         flash('error', 'Your form session expired. Please try again.');
     } else {
-        $exists = $db->prepare('SELECT id FROM forms WHERE id = ?');
-        $exists->execute([$formId]);
-        if (!$exists->fetch()) {
-            flash('error', 'Form not found.');
-        } else {
-            $request = $db->prepare("INSERT INTO form_download_requests (form_id, user_id, status) VALUES (?, ?, 'pending') ON DUPLICATE KEY UPDATE status = 'pending', reviewed_by = NULL, reviewed_at = NULL, downloaded_at = NULL, created_at = NOW()");
-            $request->execute([$formId, current_user_id()]);
-            log_activity('form_access_requested', 'forms', $formId);
-            flash('success', 'Access request sent to the RPO admin.');
+        try {
+            $exists = $db->prepare('SELECT id FROM forms WHERE id = ?');
+            $exists->execute([$formId]);
+            if (!$exists->fetch()) {
+                flash('error', 'Form not found.');
+            } else {
+                $request = $db->prepare("INSERT INTO form_download_requests (form_id, user_id, status) VALUES (?, ?, 'pending') ON DUPLICATE KEY UPDATE status = 'pending', reviewed_by = NULL, reviewed_at = NULL, downloaded_at = NULL, created_at = NOW()");
+                $request->execute([$formId, current_user_id()]);
+                log_activity('form_access_requested', 'forms', $formId);
+                flash('success', 'Access request sent to the RPO admin.');
+            }
+        } catch (Throwable $e) {
+            error_log('forms/index.php access request failed: ' . $e->getMessage());
+            flash('error', 'Could not submit your access request. Please try again.');
         }
     }
     header('Location: /rpo-portal/forms/index.php' . ($category ? '?category=' . urlencode($category) : ''));

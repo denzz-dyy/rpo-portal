@@ -21,16 +21,31 @@ if (!csrf_is_valid('booking_cancel', $_POST['csrf_token'] ?? null)) {
 }
 
 $db = get_db();
-$stmt = $db->prepare("SELECT id, status FROM lab_bookings WHERE id = ? AND student_id = ?");
-$stmt->execute([$booking_id, current_user_id()]);
-$booking = $stmt->fetch();
+try {
+    $db->beginTransaction();
+    $stmt = $db->prepare('SELECT id, status FROM lab_bookings WHERE id = ? AND student_id = ? FOR UPDATE');
+    $stmt->execute([$booking_id, current_user_id()]);
+    $booking = $stmt->fetch();
 
-if (!$booking || !in_array($booking['status'], ['pending', 'approved'], true)) {
-    flash('error', 'This booking can no longer be cancelled.');
-} else {
-    $db->prepare("UPDATE lab_bookings SET status = 'cancelled' WHERE id = ?")->execute([$booking_id]);
-    log_activity('booking_cancelled', 'lab_bookings', $booking_id);
-    flash('success', 'Booking cancelled.');
+    if (!$booking || !in_array($booking['status'], ['pending', 'approved'], true)) {
+        $db->rollBack();
+        flash('error', 'This booking can no longer be cancelled.');
+    } else {
+        $upd = $db->prepare("UPDATE lab_bookings SET status = 'cancelled' WHERE id = ? AND student_id = ? AND status IN ('pending','approved')");
+        $upd->execute([$booking_id, current_user_id()]);
+        if ($upd->rowCount() !== 1) {
+            $db->rollBack();
+            flash('error', 'This booking was just updated and can no longer be cancelled.');
+        } else {
+            $db->commit();
+            log_activity('booking_cancelled', 'lab_bookings', $booking_id);
+            flash('success', 'Booking cancelled.');
+        }
+    }
+} catch (Throwable $e) {
+    if ($db->inTransaction()) $db->rollBack();
+    error_log('bookings/cancel.php failed: ' . $e->getMessage());
+    flash('error', 'Could not cancel this booking. Please try again.');
 }
 
 header('Location: /rpo-portal/bookings/index.php');
