@@ -5,6 +5,7 @@
 require_once __DIR__ . '/config/database.php';
 require_once __DIR__ . '/includes/auth.php';
 
+// Handle user authentication and redirect
 // Already logged in → go to dashboard
 if (is_logged_in()) {
     header('Location: /rpo-portal/index.php');

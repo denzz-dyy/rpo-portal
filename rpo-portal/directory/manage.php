@@ -17,6 +17,10 @@ $active_nav = 'directory_manage';
 $db = get_db();
 $errors = [];
 
+// Handle research directory management,
+// including adding, editing, and updating
+// research information and classifications.
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $action = $_POST['action'] ?? '';
 
