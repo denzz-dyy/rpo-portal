@@ -34,6 +34,10 @@ if ($edit_id > 0 && $_SERVER['REQUEST_METHOD'] !== 'POST') {
     ];
 }
 
+// Process form creation and updates,
+// including document uploads and version
+// history management.
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $action = $_POST['action'] ?? '';
 

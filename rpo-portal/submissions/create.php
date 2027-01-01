@@ -14,6 +14,10 @@ $active_nav = 'submissions';
 $errors = [];
 $values = [];
 
+// Process new research submissions.
+// Validate the submitted information and
+// handle research document uploads.
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_require('submission_create');
 

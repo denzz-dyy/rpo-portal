@@ -1,3 +1,4 @@
+# Configure the application service and deployment settings for Render.
 services:
   - type: web
     name: rpo-portal
